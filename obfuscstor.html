@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Vajesty Obfus</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f6f8; --fg:#111; --panel:#fff; --line:#ccc; --muted:#666; --accent:#4f7cff; --accent-fg:#fff; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#111; --fg:#eee; --panel:#1b1b1b; --line:#333; --muted:#888; --accent:#4f7cff; --accent-fg:#fff; } }
+  :root[data-theme="dark"] { --bg:#111; --fg:#eee; --panel:#1b1b1b; --line:#333; --muted:#888; --accent:#4f7cff; --accent-fg:#fff; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg); margin:0; padding:20px; }
+  .banner { display:block; width:100%; max-width:720px; height:auto; border-radius:10px; margin:0 0 12px; }
+  h1 { font-size:24px; margin:0 0 12px; font-weight:800; }
+  .frame { max-height: calc(100vh - 110px); overflow-y: auto; border:1px solid var(--line); border-radius:8px; padding:12px; background:var(--panel); }
+  .top { position: sticky; top: -12px; z-index: 1; background: var(--panel); padding: 0 0 8px; }
+  textarea { width:100%; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:10px; font-family:monospace; font-size:13px; }
+  #input { height:180px; }
+  #output { height:380px; white-space:pre; overflow:auto; }
+  .row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:8px 0; }
+  button { background:var(--accent); color:var(--accent-fg); border:0; padding:10px 18px; border-radius:6px; cursor:pointer; font-weight:600; }
+  label { font-size:13px; user-select:none; cursor:pointer; }
+  .stat { color:var(--muted); font-size:13px; }
+  .result { margin-top:8px; }
+</style>
+</head>
+<body>
+<!-- Tempel kembali tag <img class="banner" ...> dari file lamamu di sini jika ingin menampilkan gambar banner -->
+<h1>Vajesty Obfus</h1>
+<div class="frame">
+  <div class="top">
+    <textarea id="input" placeholder="Tempel script Luau di sini..."></textarea>
+    <div class="row">
+      <label><input type="checkbox" id="optEnc" checked> String Pool + Base64 Cipher</label>
+      <label><input type="checkbox" id="optRen" checked> Acak Variabel & Fungsi</label>
+      <label><input type="checkbox" id="optNum" checked> Obfuscate Angka (Hex/Bin)</label>
+      <label><input type="checkbox" id="optVm" checked> VM v2 + Anti-Tamper</label>
+      <label><input type="checkbox" id="optMin" checked> Minify 1 Baris</label>
+      <button id="run">Obfuscate</button>
+    </div>
+  </div>
+  <div id="result" class="result" hidden>
+    <div class="row">
+      <button id="copy">Salin</button>
+      <span class="stat" id="stat"></span>
+    </div>
+    <textarea id="output" wrap="off" readonly></textarea>
+  </div>
+</div>
+
+<script>
+const LUA_KEYWORDS = new Set([
+  "and","break","do","else","elseif","end","false","for","function",
+  "goto","if","in","local","nil","not","or","repeat","return","then",
+  "true","until","while","continue"
+]);
+
+function randInt(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = randInt(0, i);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+const STD_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".split("");
+
+function makeShuffledAlphabet() {
+  return shuffle(STD_B64).join("");
+}
+
+function encodeCustomB64(bytes, alpha) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const n = (b0 << 16) | (b1 << 8) | b2;
+    out += alpha[(n >> 18) & 63];
+    out += alpha[(n >> 12) & 63];
+    out += i + 1 < bytes.length ? alpha[(n >> 6) & 63] : "";
+    out += i + 2 < bytes.length ? alpha[n & 63] : "";
+  }
+  return out;
+}
+
+// Nama variabel acak huruf besar/kecil + angka
+function makeNameGen() {
+  const used = new Set();
+  const heads = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+  const body = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+  return () => {
+    let name;
+    do {
+      const len = randInt(6, 12);
+      name = heads[randInt(0, heads.length - 1)];
+      for (let i = 1; i < len; i++) {
+        name += body[randInt(0, body.length - 1)];
+      }
+    } while (used.has(name) || LUA_KEYWORDS.has(name));
+    used.add(name);
+    return name;
+  };
+}
+
+// Format angka campuran: hex (0x...), binary (0b...), atau desimal
+function fmtNum(n) {
+  const mode = randInt(0, 2);
+  const neg = n < 0;
+  const abs = Math.abs(n);
+  let s;
+  if (mode === 0) s = "0x" + abs.toString(16).toUpperCase();
+  else if (mode === 1 && abs < 4096) s = "0b" + abs.toString(2);
+  else s = String(abs);
+  return (neg ? "-" : "") + s;
+}
+
+function tokenize(src) {
+  const tokens = [];
+  let i = 0, n = src.length;
+  while (i < n) {
+    const c = src[i];
+    if (/\s/.test(c)) { i++; continue; }
+
+    // Komentar
+    if (c === "-" && src[i + 1] === "-") {
+      const m = /^\[(=*)\[/.exec(src.slice(i + 2));
+      if (m) {
+        const close = "]" + m[1] + "]";
+        const e = src.indexOf(close, i + 2 + m[0].length);
+        i = e < 0 ? n : e + close.length;
+      } else {
+        const e = src.indexOf("\n", i);
+        i = e < 0 ? n : e;
+      }
+      continue;
+    }
+
+    // String biasa
+    if (c === '"' || c === "'") {
+      let j = i + 1, raw = "";
+      while (j < n && src[j] !== c) {
+        if (src[j] === "\\") { raw += src[j] + (src[j + 1] || ""); j += 2; }
+        else { raw += src[j]; j++; }
+      }
+      i = j + 1;
+      tokens.push({ type: "str", quote: c, raw, val: c + raw + c });
+      continue;
+    }
+
+    // Long string
+    if (c === "[") {
+      const m = /^\[(=*)\[/.exec(src.slice(i));
+      if (m) {
+        const close = "]" + m[1] + "]";
+        const e = src.indexOf(close, i + m[0].length);
+        const end = e < 0 ? n : e + close.length;
+        tokens.push({ type: "longstr", val: src.slice(i, end) });
+        i = end;
+        continue;
+      }
+    }
+
+    // Angka
+    if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(src[i + 1] || ""))) {
+      let j = i;
+      if (c === "0" && (src[i + 1] === "x" || src[i + 1] === "X")) {
+        j += 2;
+        while (j < n && /[0-9a-fA-F_]/.test(src[j])) j++;
+      } else {
+        while (j < n && /[0-9._eE+-]/.test(src[j])) {
+          if ((src[j] === "+" || src[j] === "-") && src[j - 1] !== "e" && src[j - 1] !== "E") break;
+          j++;
+        }
+      }
+      tokens.push({ type: "num", val: src.slice(i, j) });
+      i = j;
+      continue;
+    }
+
+    // Identifier / Keyword
+    if (/[a-zA-Z_]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[a-zA-Z0-9_]/.test(src[j])) j++;
+      const word = src.slice(i, j);
+      tokens.push({ type: LUA_KEYWORDS.has(word) ? "kw" : "id", val: word });
+      i = j;
+      continue;
+    }
+
+    const three = src.slice(i, i + 3);
+    if (three === "..." || three === "..=") {
+      tokens.push({ type: "sym", val: three });
+      i += 3;
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (["==","~=","<=",">=","..","//","->","+=","-=","*=","/=","%=","^="].includes(two)) {
+      tokens.push({ type: "sym", val: two });
+      i += 2;
+      continue;
+    }
+
+    tokens.push({ type: "sym", val: c });
+    i++;
+  }
+  return tokens;
+}
+
+function unescapeLuaStr(raw) {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\\") {
+      const next = raw[i + 1];
+      if (next === "n") { out += "\n"; i++; }
+      else if (next === "r") { out += "\r"; i++; }
+      else if (next === "t") { out += "\t"; i++; }
+      else if (next === "\\") { out += "\\"; i++; }
+      else if (next === '"') { out += '"'; i++; }
+      else if (next === "'") { out += "'"; i++; }
+      else if (/[0-9]/.test(next)) {
+        let num = "", j = i + 1;
+        while (j < raw.length && num.length < 3 && /[0-9]/.test(raw[j])) num += raw[j++];
+        out += String.fromCharCode(parseInt(num, 10));
+        i = j - 1;
+      } else {
+        out += next || "";
+        i++;
+      }
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+
+function obfuscateNumber(val, bxorFn = "bit32.bxor", bandFn = "bit32.band") {
+  if (!/^[0-9]+$/.test(val)) return val;
+  const num = parseInt(val, 10);
+  if (num > 65535 || isNaN(num)) return val;
+  const mode = randInt(0, 3);
+  if (mode === 0) {
+    const mask = randInt(100, 16000);
+    return `(${bxorFn}(${fmtNum(num ^ mask)},${fmtNum(mask)}))`;
+  } else if (mode === 1) {
+    const a = randInt(50, 9000), b = randInt(10, 900);
+    return `((${fmtNum(num + a - b)})-(${fmtNum(a - b)}))`;
+  } else if (mode === 2) {
+    const c = randInt(2, 13), r = num % c, q = (num - r) / c;
+    return `((${fmtNum(q)}*${fmtNum(c)})+${fmtNum(r)})`;
+  } else {
+    const m = randInt(100, 4096);
+    return `(${bandFn}(${bxorFn}(${fmtNum(num ^ m)},${fmtNum(m)}),0xFFFF))`;
+  }
+}
+
+function collectLocalNames(tokens) {
+  const locals = new Set();
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type !== "kw") continue;
+
+    if (t.val === "local" && tokens[i + 1]?.val === "function" && tokens[i + 2]?.type === "id") {
+      locals.add(tokens[i + 2].val);
+      let j = i + 3;
+      if (tokens[j]?.val === "(") {
+        j++;
+        while (j < tokens.length && tokens[j].val !== ")") {
+          if (tokens[j].type === "id" && tokens[j].val !== "_") locals.add(tokens[j].val);
+          j++;
+        }
+      }
+      continue;
+    }
+
+    if (t.val === "local") {
+      let j = i + 1;
+      while (j < tokens.length && tokens[j].type === "id") {
+        if (tokens[j].val !== "_") locals.add(tokens[j].val);
+        j++;
+        if (tokens[j]?.val === ",") j++;
+        else break;
+      }
+      continue;
+    }
+
+    if (t.val === "function") {
+      let j = i + 1;
+      while (j < tokens.length && tokens[j].val !== "(") j++;
+      if (tokens[j]?.val === "(") {
+        j++;
+        while (j < tokens.length && tokens[j].val !== ")") {
+          if (tokens[j].type === "id" && tokens[j].val !== "_") locals.add(tokens[j].val);
+          j++;
+        }
+      }
+      continue;
+    }
+
+    if (t.val === "for") {
+      let j = i + 1;
+      while (j < tokens.length && tokens[j].type === "id") {
+        if (tokens[j].val !== "_") locals.add(tokens[j].val);
+        j++;
+        if (tokens[j]?.val === ",") j++;
+        else break;
+      }
+    }
+  }
+  return locals;
+}
+
+function needSpace(prev, curr) {
+  if (!prev) return false;
+  const isWord = s => /[a-zA-Z0-9_]/.test(s);
+  if (isWord(prev[prev.length - 1]) && isWord(curr[0])) return true;
+  if (prev === "-" && curr.startsWith("-")) return true;
+  if (prev.endsWith(".") && curr.startsWith(".")) return true;
+  return false;
+}
+
+function makeB64DecoderLua(fnName, alphaVar, api, nextName) {
+  const s = nextName(), rev = nextName(), out = nextName(), i = nextName();
+  const c1 = nextName(), c2 = nextName(), c3 = nextName(), c4 = nextName(), len = nextName();
+  return (
+    `local function ${fnName}(${s})` +
+      `local ${rev}={};` +
+      `for ${i}=1,#${alphaVar} do ${rev}[${api.sbyte}(${alphaVar},${i})]=${i}-1 end;` +
+      `local ${out}={};` +
+      `local ${len}=#${s};` +
+      `local ${i}=1;` +
+      `while ${i}<=${len} do ` +
+        `local ${c1}=${rev}[${api.sbyte}(${s},${i})]or 0;` +
+        `local ${c2}=${rev}[${api.sbyte}(${s},${i}+1)]or 0;` +
+        `local ${c3}=${rev}[${api.sbyte}(${s},${i}+2)];` +
+        `local ${c4}=${rev}[${api.sbyte}(${s},${i}+3)];` +
+        `${out}[#${out}+1]=${api.schar}(${api.bor}(${api.lsh}(${c1},2),${api.rsh}(${c2},4)));` +
+        `if ${c3} then ` +
+          `${out}[#${out}+1]=${api.schar}(${api.bor}(${api.lsh}(${api.band}(${c2},0xF),4),${api.rsh}(${c3},2)));` +
+          `if ${c4} then ` +
+            `${out}[#${out}+1]=${api.schar}(${api.bor}(${api.lsh}(${api.band}(${c3},0x3),6),${c4}))` +
+          `end ` +
+        `end;` +
+        `${i}=${i}+4 ` +
+      `end;` +
+      `return ${api.tcat}(${out})` +
+    `end;`
+  );
+}
+
+function makeApiAliases(nextName) {
+  const api = {
+    sbyte: nextName(),
+    schar: nextName(),
+    tcat: nextName(),
+    bxor: nextName(),
+    bor: nextName(),
+    band: nextName(),
+    lsh: nextName(),
+    rsh: nextName()
+  };
+  const decl =
+    `local ${api.sbyte}=string.byte;` +
+    `local ${api.schar}=string.char;` +
+    `local ${api.tcat}=table.concat;` +
+    `local ${api.bxor}=bit32.bxor;` +
+    `local ${api.bor}=bit32.bor;` +
+    `local ${api.band}=bit32.band;` +
+    `local ${api.lsh}=bit32.lshift;` +
+    `local ${api.rsh}=bit32.rshift;`;
+  return { api, decl };
+}
+
+// === LAYER 1 & 2: SOURCE-LEVEL OBFUSCATION ===
+function obfuscateSource(src, opts, nextName) {
+  const tokens = tokenize(src);
+  const renameMap = new Map();
+  if (opts.rename) {
+    for (const name of collectLocalNames(tokens)) {
+      renameMap.set(name, nextName());
+    }
+  }
+
+  const { api, decl: apiDecl } = makeApiAliases(nextName);
+  const alpha = makeShuffledAlphabet();
+  const keyBytes = Array.from({ length: randInt(16, 24) }, () => randInt(1, 254));
+  const salt = randInt(17, 113);
+  const step = randInt(3, 19);
+  const rawPool = [];
+  const strIdMap = new Map();
+
+  const alphaVar = nextName(), b64Fn = nextName();
+  const poolVar = nextName(), mapVar = nextName(), decVar = nextName();
+  const keyVar = nextName(), cacheVar = nextName();
+
+  function addString(rawStr) {
+    const plain = unescapeLuaStr(rawStr);
+    if (strIdMap.has(plain)) return strIdMap.get(plain);
+    const bytes = new TextEncoder().encode(plain);
+    const enc = Array.from(bytes, (b, idx) => {
+      const k = keyBytes[idx % keyBytes.length];
+      return ((b ^ k) + (idx * step + salt)) & 255;
+    });
+    const logicalId = rawPool.length + 1;
+    rawPool.push({ logicalId, lit: `"${encodeCustomB64(enc, alpha)}"` });
+    strIdMap.set(plain, logicalId);
+    return logicalId;
+  }
+
+  const parts = [];
+  let braceDepth = 0;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const prev = tokens[i - 1];
+    const next = tokens[i + 1];
+
+    if (t.val === "{") braceDepth++;
+    if (t.val === "}") braceDepth = Math.max(0, braceDepth - 1);
+
+    let out = t.val;
+    if (t.type === "str" && opts.enc && t.raw.length > 0) {
+      const id = addString(t.raw);
+      out = `${decVar}(${opts.num ? obfuscateNumber(String(id), api.bxor, api.band) : fmtNum(id)})`;
+    } else if (t.type === "num" && opts.num) {
+      out = obfuscateNumber(t.val, api.bxor, api.band);
+    } else if (t.type === "id" && opts.rename && renameMap.has(t.val)) {
+      const isField = prev && (prev.val === "." || prev.val === ":");
+      const isTableKey = braceDepth > 0 && prev && (prev.val === "{" || prev.val === ",") && next && next.val === "=";
+      if (!isField && !isTableKey) out = renameMap.get(t.val);
+    }
+    parts.push(out);
+  }
+
+  let body = "";
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0 && needSpace(parts[i - 1], parts[i])) body += " ";
+    body += parts[i];
+  }
+
+  let header = apiDecl;
+  if (opts.enc && rawPool.length > 0) {
+    const shuffled = shuffle(rawPool);
+    const remap = new Array(rawPool.length);
+    shuffled.forEach((item, idx) => {
+      remap[item.logicalId - 1] = idx + 1;
+    });
+
+    const keyExpr = keyBytes.map(k => {
+      const m = randInt(1, 250);
+      return `${api.bxor}(${fmtNum(k ^ m)},${fmtNum(m)})`;
+    }).join(",");
+
+    const p1 = nextName(), p2 = nextName(), p3 = nextName(), p4 = nextName(), p5 = nextName(), p6 = nextName();
+    header +=
+      `local ${alphaVar}="${alpha}";` +
+      makeB64DecoderLua(b64Fn, alphaVar, api, nextName) +
+      `local ${keyVar}={${keyExpr}};` +
+      `local ${poolVar}={${shuffled.map(x => x.lit).join(",")}};` +
+      `local ${mapVar}={${remap.map(fmtNum).join(",")}};` +
+      `local ${cacheVar}={};` +
+      `local function ${decVar}(${p1})` +
+        `local ${p2}=${mapVar}[${p1}];` +
+        `if ${cacheVar}[${p2}]then return ${cacheVar}[${p2}]end;` +
+        `local ${p3}=${b64Fn}(${poolVar}[${p2}]);` +
+        `local ${p4}={};` +
+        `for ${p5}=1,#${p3} do ` +
+          `local ${p6}=(${api.sbyte}(${p3},${p5})-((${p5}-1)*${fmtNum(step)}+${fmtNum(salt)}))%256;` +
+          `${p4}[${p5}]=${api.schar}(${api.bxor}(${p6},${keyVar}[((${p5}-1)%#${keyVar})+1]))` +
+        `end;` +
+        `${cacheVar}[${p2}]=${api.tcat}(${p4});` +
+        `return ${cacheVar}[${p2}]` +
+      `end;`;
+  }
+
+  const d1 = nextName(), d2 = nextName(), d3 = nextName();
+  const junk = `local ${d1}=${fmtNum(randInt(10,99))};local ${d2}=${fmtNum(randInt(10,99))};if ${d1}>${fmtNum(randInt(200,900))} then local ${d3}=${d1}*${d2} end;`;
+  return `return(function(...)${junk}${header}${body} end)(...)`;
+}
+
+// === LAYER 3: POLYMORPHIC VM v2 (CONTROL-FLOW FLATTENING + CHUNKED BASE64) ===
+function wrapInVM(luaPayload, nextName) {
+  const { api, decl: apiDecl } = makeApiAliases(nextName);
+  const bytes = new TextEncoder().encode(luaPayload);
+  const alpha = makeShuffledAlphabet();
+  const vmKey = Array.from({ length: randInt(16, 26) }, () => randInt(1, 254));
+  const vSalt = randInt(13, 113);
+  const vStep = randInt(3, 19);
+
+  const encBytes = Array.from(bytes, (b, i) => {
+    const k = vmKey[i % vmKey.length];
+    const r = (i * vStep + vSalt) & 255;
+    return ((b ^ k) + r) & 255;
+  });
+
+  let checksum = 0;
+  for (let i = 0; i < encBytes.length; i++) {
+    checksum = (checksum + encBytes[i] * ((i % 13) + 1)) % 65521;
+  }
+
+  const b64Full = encodeCustomB64(encBytes, alpha);
+  const chunks = [];
+  let pos = 0;
+  while (pos < b64Full.length) {
+    const size = randInt(24, 48);
+    chunks.push({ id: chunks.length + 1, str: b64Full.slice(pos, pos + size) });
+    pos += size;
+  }
+  const shuffledChunks = shuffle(chunks);
+  const chunkOrder = new Array(chunks.length);
+  shuffledChunks.forEach((c, idx) => {
+    chunkOrder[c.id - 1] = idx + 1;
+  });
+
+  const stPool = shuffle(Array.from({ length: 120 }, (_, i) => i + 10));
+  const S_ASSEMBLE = stPool[0];
+  const S_JUNK1    = stPool[1];
+  const S_VERIFY   = stPool[2];
+  const S_KEY      = stPool[3];
+  const S_JUNK2    = stPool[4];
+  const S_DECODE   = stPool[5];
+  const S_JUNK3    = stPool[6];
+  const S_EXEC     = stPool[7];
+  const S_DONE     = stPool[8];
+
+  const vAlpha = nextName(), vB64 = nextName(), vChunks = nextName(), vOrder = nextName();
+  const vState = nextName(), vStack = nextName(), vKey = nextName(), vOut = nextName();
+  const vSum = nextName(), vLoad = nextName(), vI = nextName(), vB = nextName();
+  const vD = nextName(), vT = nextName(), vBuf = nextName(), vFn = nextName(), vErr = nextName();
+
+  const keyExpr = vmKey.map(k => {
+    const m = randInt(1, 250);
+    return `${api.bxor}(${fmtNum(k ^ m)},${fmtNum(m)})`;
+  }).join(",");
+
+  const handlers = [
+    `if ${vState}==${fmtNum(S_ASSEMBLE)} then local ${vBuf}={};for ${vI}=1,#${vOrder} do ${vBuf}[${vI}]=${vChunks}[${vOrder}[${vI}]]end;${vStack}[1]=${vB64}(${api.tcat}(${vBuf}));${vStack}[2]={};${vState}=${fmtNum(S_JUNK1)}`,
+    `elseif ${vState}==${fmtNum(S_JUNK1)} then ${vStack}[9]=${api.bxor}(${fmtNum(randInt(10,999))},${fmtNum(randInt(10,999))});${vState}=${fmtNum(S_VERIFY)}`,
+    `elseif ${vState}==${fmtNum(S_VERIFY)} then local ${vSum}=0;local ${vD}=${vStack}[1];for ${vI}=1,#${vD} do ${vSum}=(${vSum}+${api.sbyte}(${vD},${vI})*(((${vI}-1)%13)+1))%0xFFF1 end;if ${vSum}~=${fmtNum(checksum)} then ${vState}=${fmtNum(S_DONE)} else ${vState}=${fmtNum(S_KEY)} end`,
+    `elseif ${vState}==${fmtNum(S_KEY)} then ${vKey}={${keyExpr}};${vState}=${fmtNum(S_JUNK2)}`,
+    `elseif ${vState}==${fmtNum(S_JUNK2)} then ${vStack}[10]=(${fmtNum(randInt(2,9))}*${fmtNum(randInt(10,99))})-${fmtNum(randInt(1,50))};${vState}=${fmtNum(S_DECODE)}`,
+    `elseif ${vState}==${fmtNum(S_DECODE)} then local ${vD}=${vStack}[1];local ${vT}=${vStack}[2];for ${vI}=1,#${vD} do local ${vB}=(${api.sbyte}(${vD},${vI})-((${vI}-1)*${fmtNum(vStep)}+${fmtNum(vSalt)}))%256;${vT}[${vI}]=${api.schar}(${api.bxor}(${vB},${vKey}[((${vI}-1)%#${vKey})+1]))end;${vOut}=${api.tcat}(${vT});${vState}=${fmtNum(S_JUNK3)}`,
+    `elseif ${vState}==${fmtNum(S_JUNK3)} then ${vStack}[11]=${api.band}(${api.bor}(${fmtNum(randInt(1,255))},${fmtNum(randInt(1,255))}),0xFF);${vState}=${fmtNum(S_EXEC)}`,
+    `elseif ${vState}==${fmtNum(S_EXEC)} then local ${vLoad}=(loadstring or load);if not ${vLoad} then error("VM error") end;local ${vFn},${vErr}=${vLoad}(${vOut});if not ${vFn} then error(${vErr}) end;${vState}=${fmtNum(S_DONE)};return ${vFn}(...)`
+  ];
+
+  const execHandler = handlers[handlers.length - 1];
+  const chain = [handlers[0], ...shuffle(handlers.slice(1, -1)), execHandler].join(" ") + " end;";
+
+  return (
+    `return(function(...)` +
+      apiDecl +
+      `local ${vAlpha}="${alpha}";` +
+      makeB64DecoderLua(vB64, vAlpha, api, nextName) +
+      `local ${vChunks}={${shuffledChunks.map(c => `"${c.str}"`).join(",")}};` +
+      `local ${vOrder}={${chunkOrder.map(fmtNum).join(",")}};` +
+      `local ${vStack}={};` +
+      `local ${vKey};` +
+      `local ${vOut};` +
+      `local ${vState}=${fmtNum(S_ASSEMBLE)};` +
+      `while ${vState}~=${fmtNum(S_DONE)} do ${chain} end ` +
+    `end)(...)`
+  );
+}
+
+// === ASCII ART HEADER (TETAP UTUH) ===
+const GLYPH = {
+  V: ["█   █", "█   █", "█   █", " █ █ ", "  █  "],
+  A: [" ███ ", "█   █", "█████", "█   █", "█   █"],
+  J: ["  ███", "    █", "    █", "█   █", " ███ "],
+  E: ["█████", "█    ", "████ ", "█    ", "█████"],
+  S: [" ████", "█    ", " ███ ", "    █", "████ "],
+  T: ["█████", "  █  ", "  █  ", "  █  ", "  █  "],
+  Y: ["█   █", " █ █ ", "  █  ", "  █  ", "  █  "],
+  O: [" ███ ", "█   █", "█   █", "█   █", " ███ "],
+  B: ["████ ", "█   █", "████ ", "█   █", "████ "],
+  F: ["█████", "█    ", "████ ", "█    ", "█    "],
+  U: ["█   █", "█   █", "█   █", "█   █", " ███ "]
+};
+const BW = 76;
+let COLS = 72;
+
+function measureCols() {
+  const ta = document.getElementById("output");
+  const cs = getComputedStyle(ta);
+  const ctx = document.createElement("canvas").getContext("2d");
+  ctx.font = `${cs.fontSize} ${cs.fontFamily}`;
+  const cw = ctx.measureText("M").width || 8;
+  const inner = ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  return Math.max(BW + 2, Math.floor(inner / cw));
+}
+function center(s, width) {
+  const left = Math.floor((width - s.length) / 2);
+  return " ".repeat(Math.max(0, left)) + s;
+}
+function bigRows(word) {
+  const rows = [];
+  for (let r = 0; r < 5; r++) {
+    rows.push(word.split("").map(ch => GLYPH[ch][r].padEnd(5)).join(" "));
+  }
+  return rows;
+}
+
+document.getElementById("run").onclick = () => {
+  const src = document.getElementById("input").value;
+  if (!src.trim()) return;
+
+  const opts = {
+    enc: document.getElementById("optEnc").checked,
+    rename: document.getElementById("optRen").checked,
+    num: document.getElementById("optNum").checked,
+    vm: document.getElementById("optVm").checked,
+    minify: document.getElementById("optMin").checked
+  };
+
+  const nextName = makeNameGen();
+  let result = obfuscateSource(src, opts, nextName);
+  if (opts.vm) {
+    result = wrapInVM(result, nextName);
+  }
+  if (!opts.minify) {
+    result = result.replace(/;/g, ";\n");
+  }
+
+  document.getElementById("result").hidden = false;
+  COLS = measureCols();
+
+  const title = [...bigRows("VAJESTY"), "", ...bigRows("OBFUS")]
+    .map(l => (l ? center(l, COLS) : ""))
+    .join("\n");
+
+  const bannerInner = [
+    "",
+    "PROTECTED BY Vajesty SECURITY SYSTEM",
+    "OBFUSCATED & ENCRYPTED CODE",
+    ""
+  ].map(t => {
+    const left = Math.floor((BW - t.length) / 2);
+    return "║" + " ".repeat(Math.max(0, left)) + t + " ".repeat(Math.max(0, BW - t.length - left)) + "║";
+  });
+  const boxPad = " ".repeat(Math.max(0, Math.floor((COLS - (BW + 2)) / 2)));
+  const banner = [
+    "╔" + "═".repeat(BW) + "╗",
+    ...bannerInner,
+    "╚" + "═".repeat(BW) + "╝"
+  ].map(l => boxPad + l).join("\n");
+
+  const out = document.getElementById("output");
+  out.value = "--[==[\n" + title + "\n\n" + banner + "\n]==]\n" + result;
+  document.getElementById("stat").textContent =
+    `Asli: ${src.length} karakter → Hasil: ${result.length} karakter` + (opts.vm ? " (VM v2 Aktif)" : " (Standalone Base64)");
+};
+
+document.getElementById("copy").onclick = async () => {
+  const out = document.getElementById("output");
+  const stat = document.getElementById("stat");
+  try {
+    await navigator.clipboard.writeText(out.value);
+    stat.textContent = "Hasil disalin.";
+  } catch (e) {
+    out.select();
+    stat.textContent = "Gagal menyalin otomatis, tekan Ctrl+C.";
+  }
+};
+</script>
+</body>
+</html>
