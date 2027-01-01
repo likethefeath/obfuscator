@@ -2270,6 +2270,36 @@ function breakStatements(src) {
   return out;
 }
 
+function needsLuaSpace(a, b) {
+  const wordA = a.type === "kw" || a.type === "id" || a.type === "num";
+  const wordB = b.type === "kw" || b.type === "id" || b.type === "num";
+  if (wordA && wordB) return true;
+  if (a.type === "num" && b.text.startsWith(".")) return true;
+  if ((a.type === "str" || a.type === "longstr" || a.type === "interp") && wordB) return true;
+  if (wordA && (b.type === "str" || b.type === "longstr" || b.type === "interp")) return true;
+  const at = a.text, bt = b.text;
+  if (at.endsWith("-") && bt.startsWith("-")) return true;
+  if (at.endsWith("/") && bt.startsWith("/")) return true;
+  if (at.endsWith("[") && (bt.startsWith("[") || bt.startsWith("="))) return true;
+  if (at.endsWith("~") && bt.startsWith("=")) return true;
+  if (at.endsWith("<") && bt.startsWith("<")) return true;
+  if (at.endsWith(">") && bt.startsWith(">")) return true;
+  if (at.endsWith(".") && bt.startsWith(".")) return true;
+  return false;
+}
+
+function minifyLua(src) {
+  const tokens = tokenize(src);
+  let out = "";
+  let prev = null;
+  for (const t of tokens) {
+    if (prev && needsLuaSpace(prev, t)) out += " ";
+    out += t.text;
+    prev = t;
+  }
+  return out;
+}
+
 document.getElementById("run").onclick = () => {
   const src = document.getElementById("input").value;
   if (!src.trim()) return;
@@ -2287,7 +2317,9 @@ document.getElementById("run").onclick = () => {
   if (opts.vm) {
     result = wrapInVM(result, nextName);
   }
-  if (!opts.minify) {
+  if (opts.minify) {
+    result = minifyLua(result);
+  } else {
     result = breakStatements(result);
   }
 
@@ -2317,7 +2349,7 @@ document.getElementById("run").onclick = () => {
   const out = document.getElementById("output");
   out.value = "--[==[\n" + title + "\n\n" + banner + "\n]==]\n" + result;
   document.getElementById("stat").textContent =
-    `Asli: ${src.length} karakter → Hasil: ${result.length} karakter` + (opts.vm ? " (Bytecode VM Aktif)" : " (Standalone)");
+    `Asli: ${src.length} karakter → Hasil: ${result.length} karakter, ${result.split("\n").length} baris` + (opts.vm ? " (Bytecode VM Aktif)" : " (Standalone)");
 };
 
 document.getElementById("copy").onclick = async () => {
