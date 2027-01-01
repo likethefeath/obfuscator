@@ -56,6 +56,23 @@ const LUA_KEYWORDS = new Set([
   "true","until","while","continue"
 ]);
 
+// Globals we must never rename (and never use as generated names).
+const RESERVED = new Set([
+  "self","_","_G","_VERSION","print","warn","error","assert","pcall","xpcall",
+  "select","type","typeof","tostring","tonumber","pairs","ipairs","next",
+  "rawget","rawset","rawequal","rawlen","unpack","setmetatable","getmetatable",
+  "require","loadstring","load","dofile","getfenv","setfenv","getgenv","getrenv",
+  "getrawmetatable","setreadonly","isreadonly","newproxy","collectgarbage",
+  "tick","time","wait","spawn","delay","task","string","table","math","bit32",
+  "coroutine","os","debug","utf8","io","package","shared","plugin","game",
+  "workspace","script","Instance","Vector2","Vector3","Vector2int16",
+  "Vector3int16","CFrame","Color3","UDim","UDim2","Enum","TweenInfo","Ray",
+  "Region3","NumberRange","NumberSequence","NumberSequenceKeypoint",
+  "ColorSequence","ColorSequenceKeypoint","BrickColor","Rect","Font",
+  "PhysicalProperties","Axes","Faces","Random","DateTime","OverlapParams",
+  "RaycastParams","RaycastResult","PathWaypoint","export","type","const"
+]);
+
 function randInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
@@ -90,7 +107,6 @@ function encodeCustomB64(bytes, alpha) {
   return out;
 }
 
-// Nama variabel acak huruf besar/kecil + angka
 function makeNameGen() {
   const used = new Set();
   const heads = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
@@ -98,18 +114,15 @@ function makeNameGen() {
   return () => {
     let name;
     do {
-      const len = randInt(6, 12);
+      const len = randInt(7, 12);
       name = heads[randInt(0, heads.length - 1)];
-      for (let i = 1; i < len; i++) {
-        name += body[randInt(0, body.length - 1)];
-      }
-    } while (used.has(name) || LUA_KEYWORDS.has(name));
+      for (let i = 1; i < len; i++) name += body[randInt(0, body.length - 1)];
+    } while (used.has(name) || LUA_KEYWORDS.has(name) || RESERVED.has(name) || name.startsWith("__"));
     used.add(name);
     return name;
   };
 }
 
-// Format angka campuran: hex (0x...), binary (0b...), atau desimal
 function fmtNum(n) {
   const mode = randInt(0, 2);
   const neg = n < 0;
@@ -119,125 +132,6 @@ function fmtNum(n) {
   else if (mode === 1 && abs < 4096) s = "0b" + abs.toString(2);
   else s = String(abs);
   return (neg ? "-" : "") + s;
-}
-
-function tokenize(src) {
-  const tokens = [];
-  let i = 0, n = src.length;
-  while (i < n) {
-    const c = src[i];
-    if (/\s/.test(c)) { i++; continue; }
-
-    // Komentar
-    if (c === "-" && src[i + 1] === "-") {
-      const m = /^\[(=*)\[/.exec(src.slice(i + 2));
-      if (m) {
-        const close = "]" + m[1] + "]";
-        const e = src.indexOf(close, i + 2 + m[0].length);
-        i = e < 0 ? n : e + close.length;
-      } else {
-        const e = src.indexOf("\n", i);
-        i = e < 0 ? n : e;
-      }
-      continue;
-    }
-
-    // String biasa
-    if (c === '"' || c === "'") {
-      let j = i + 1, raw = "";
-      while (j < n && src[j] !== c) {
-        if (src[j] === "\\") { raw += src[j] + (src[j + 1] || ""); j += 2; }
-        else { raw += src[j]; j++; }
-      }
-      i = j + 1;
-      tokens.push({ type: "str", quote: c, raw, val: c + raw + c });
-      continue;
-    }
-
-    // Long string
-    if (c === "[") {
-      const m = /^\[(=*)\[/.exec(src.slice(i));
-      if (m) {
-        const close = "]" + m[1] + "]";
-        const e = src.indexOf(close, i + m[0].length);
-        const end = e < 0 ? n : e + close.length;
-        tokens.push({ type: "longstr", val: src.slice(i, end) });
-        i = end;
-        continue;
-      }
-    }
-
-    // Angka
-    if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(src[i + 1] || ""))) {
-      let j = i;
-      if (c === "0" && (src[i + 1] === "x" || src[i + 1] === "X")) {
-        j += 2;
-        while (j < n && /[0-9a-fA-F_]/.test(src[j])) j++;
-      } else {
-        while (j < n && /[0-9._eE+-]/.test(src[j])) {
-          if ((src[j] === "+" || src[j] === "-") && src[j - 1] !== "e" && src[j - 1] !== "E") break;
-          j++;
-        }
-      }
-      tokens.push({ type: "num", val: src.slice(i, j) });
-      i = j;
-      continue;
-    }
-
-    // Identifier / Keyword
-    if (/[a-zA-Z_]/.test(c)) {
-      let j = i + 1;
-      while (j < n && /[a-zA-Z0-9_]/.test(src[j])) j++;
-      const word = src.slice(i, j);
-      tokens.push({ type: LUA_KEYWORDS.has(word) ? "kw" : "id", val: word });
-      i = j;
-      continue;
-    }
-
-    const three = src.slice(i, i + 3);
-    if (three === "..." || three === "..=") {
-      tokens.push({ type: "sym", val: three });
-      i += 3;
-      continue;
-    }
-    const two = src.slice(i, i + 2);
-    if (["==","~=","<=",">=","..","//","->","+=","-=","*=","/=","%=","^="].includes(two)) {
-      tokens.push({ type: "sym", val: two });
-      i += 2;
-      continue;
-    }
-
-    tokens.push({ type: "sym", val: c });
-    i++;
-  }
-  return tokens;
-}
-
-function unescapeLuaStr(raw) {
-  let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    if (raw[i] === "\\") {
-      const next = raw[i + 1];
-      if (next === "n") { out += "\n"; i++; }
-      else if (next === "r") { out += "\r"; i++; }
-      else if (next === "t") { out += "\t"; i++; }
-      else if (next === "\\") { out += "\\"; i++; }
-      else if (next === '"') { out += '"'; i++; }
-      else if (next === "'") { out += "'"; i++; }
-      else if (/[0-9]/.test(next)) {
-        let num = "", j = i + 1;
-        while (j < raw.length && num.length < 3 && /[0-9]/.test(raw[j])) num += raw[j++];
-        out += String.fromCharCode(parseInt(num, 10));
-        i = j - 1;
-      } else {
-        out += next || "";
-        i++;
-      }
-    } else {
-      out += raw[i];
-    }
-  }
-  return out;
 }
 
 function obfuscateNumber(val, bxorFn = "bit32.bxor", bandFn = "bit32.band") {
@@ -260,69 +154,553 @@ function obfuscateNumber(val, bxorFn = "bit32.bxor", bandFn = "bit32.band") {
   }
 }
 
-function collectLocalNames(tokens) {
+// ---------------- Tokenizer (Luau-aware) ----------------
+
+function skipQuotedStr(src, i) {
+  const q = src[i];
+  let j = i + 1;
+  while (j < src.length && src[j] !== q) {
+    if (src[j] === "\\") j += 2; else j++;
+  }
+  return Math.min(src.length, j + 1);
+}
+
+function skipComment(src, i) {
+  let j = i + 2;
+  const m = /^\[(=*)\[/.exec(src.slice(j));
+  if (m) {
+    const close = "]" + m[1] + "]";
+    const e = src.indexOf(close, j + m[0].length);
+    return e < 0 ? src.length : e + close.length;
+  }
+  const e = src.indexOf("\n", j);
+  return e < 0 ? src.length : e;
+}
+
+function skipLongStr(src, i) {
+  const m = /^\[(=*)\[/.exec(src.slice(i));
+  if (!m) return -1;
+  const close = "]" + m[1] + "]";
+  const e = src.indexOf(close, i + m[0].length);
+  return e < 0 ? src.length : e + close.length;
+}
+
+function parseInterpParts(src, start) {
+  let i = start + 1;
+  const n = src.length;
+  const parts = [];
+  let text = "";
+  const flush = () => { if (text.length) { parts.push({ type: "text", raw: text }); text = ""; } };
+  while (i < n) {
+    const c = src[i];
+    if (c === "\\") { text += src.slice(i, i + 2); i += 2; continue; }
+    if (c === "`") { i++; flush(); break; }
+    if (c === "{") {
+      flush();
+      let depth = 1, j = i + 1;
+      while (j < n && depth > 0) {
+        const ch = src[j];
+        if (ch === '"' || ch === "'") { j = skipQuotedStr(src, j); continue; }
+        if (ch === "`") { j = parseInterpParts(src, j).end; continue; }
+        if (ch === "[") { const le = skipLongStr(src, j); if (le >= 0) { j = le; continue; } }
+        if (ch === "-" && src[j + 1] === "-") { j = skipComment(src, j); continue; }
+        if (ch === "{") depth++;
+        else if (ch === "}") { depth--; if (depth === 0) break; }
+        j++;
+      }
+      parts.push({ type: "expr", src: src.slice(i + 1, j) });
+      i = (j < n) ? j + 1 : n;
+      continue;
+    }
+    text += c; i++;
+  }
+  flush();
+  return { parts, end: i };
+}
+
+const TWO_SYM = ["==","~=","<=",">=","..","//","->","+=","-=","*=","/=","%=","^=","::","<<",">>"];
+
+function tokenize(src) {
+  const tokens = [];
+  const n = src.length;
+  let i = 0, nl = true;
+  const push = (t) => { t.nlBefore = nl; nl = false; t.text = src.slice(t.start, t.end); tokens.push(t); };
+  while (i < n) {
+    const c = src[i];
+    if (c === "\n" || c === "\r") { nl = true; i++; continue; }
+    if (c === " " || c === "\t" || c === "\f" || c === "\v") { i++; continue; }
+
+    // comment
+    if (c === "-" && src[i + 1] === "-") {
+      const end = skipComment(src, i);
+      if (src.slice(i, end).includes("\n")) nl = true;
+      i = end;
+      continue;
+    }
+
+    // quoted string
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < n && src[j] !== c) {
+        if (src[j] === "\\") j += 2; else j++;
+      }
+      const end = Math.min(n, j + 1);
+      push({ type: "str", quote: c, raw: src.slice(i + 1, Math.min(j, n)), start: i, end });
+      i = end;
+      continue;
+    }
+
+    // long string
+    if (c === "[") {
+      const m = /^\[(=*)\[/.exec(src.slice(i));
+      if (m) {
+        const close = "]" + m[1] + "]";
+        const e = src.indexOf(close, i + m[0].length);
+        const contentStart = i + m[0].length;
+        const end = e < 0 ? n : e + close.length;
+        const raw = e < 0 ? src.slice(contentStart) : src.slice(contentStart, e);
+        push({ type: "longstr", raw, start: i, end });
+        i = end;
+        continue;
+      }
+    }
+
+    // interpolated string
+    if (c === "`") {
+      const { parts, end } = parseInterpParts(src, i);
+      push({ type: "interp", parts, start: i, end });
+      i = end;
+      continue;
+    }
+
+    // number
+    if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(src[i + 1] || ""))) {
+      let j = i;
+      if (c === "0" && (src[i + 1] === "x" || src[i + 1] === "X")) {
+        j += 2;
+        while (j < n && /[0-9a-fA-F_]/.test(src[j])) j++;
+        if (src[j] === "p" || src[j] === "P") {
+          let k = j + 1;
+          if (src[k] === "+" || src[k] === "-") k++;
+          if (/[0-9]/.test(src[k] || "")) { j = k; while (j < n && /[0-9_]/.test(src[j])) j++; }
+        }
+      } else if (c === "0" && (src[i + 1] === "b" || src[i + 1] === "B")) {
+        j += 2;
+        while (j < n && /[01_]/.test(src[j])) j++;
+      } else {
+        while (j < n) {
+          const ch = src[j];
+          if (/[0-9_]/.test(ch)) { j++; continue; }
+          if (ch === ".") { if (src[j + 1] === ".") break; j++; continue; }
+          if (ch === "e" || ch === "E") {
+            let k = j + 1;
+            if (src[k] === "+" || src[k] === "-") k++;
+            if (/[0-9]/.test(src[k] || "")) { j = k; continue; }
+            break;
+          }
+          break;
+        }
+      }
+      push({ type: "num", val: src.slice(i, j), start: i, end: j });
+      i = j;
+      continue;
+    }
+
+    // identifier / keyword
+    if (/[a-zA-Z_]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[a-zA-Z0-9_]/.test(src[j])) j++;
+      const word = src.slice(i, j);
+      push({ type: LUA_KEYWORDS.has(word) ? "kw" : "id", val: word, start: i, end: j });
+      i = j;
+      continue;
+    }
+
+    const three = src.slice(i, i + 3);
+    if (three === "..." || three === "..=") {
+      push({ type: "sym", val: three, start: i, end: i + 3 });
+      i += 3;
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (TWO_SYM.includes(two)) {
+      push({ type: "sym", val: two, start: i, end: i + 2 });
+      i += 2;
+      continue;
+    }
+    push({ type: "sym", val: c, start: i, end: i + 1 });
+    i++;
+  }
+  return tokens;
+}
+
+// ---------------- Byte-accurate Lua string decoding ----------------
+
+function utf8Push(cp, out) {
+  if (cp < 0x80) out.push(cp);
+  else if (cp < 0x800) { out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F)); }
+  else if (cp < 0x10000) { out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F)); }
+  else { out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F)); }
+}
+
+function decodeBytes(raw, isLong) {
+  const out = [];
+  if (isLong) {
+    let s = raw.replace(/\r\n?/g, "\n");
+    if (s.startsWith("\n")) s = s.slice(1);
+    for (const ch of s) {
+      const cp = ch.codePointAt(0);
+      if (cp < 0x80) out.push(cp); else utf8Push(cp, out);
+    }
+    return out;
+  }
+  const s = raw;
+  for (let i = 0; i < s.length;) {
+    const ch = s[i];
+    if (ch !== "\\") {
+      const cp = s.codePointAt(i);
+      if (cp < 0x80) out.push(cp); else utf8Push(cp, out);
+      i += cp > 0xFFFF ? 2 : 1;
+      continue;
+    }
+    const nx = s[i + 1];
+    if (nx === undefined) break;
+    if (nx === "n") { out.push(10); i += 2; continue; }
+    if (nx === "r") { out.push(13); i += 2; continue; }
+    if (nx === "t") { out.push(9); i += 2; continue; }
+    if (nx === "a") { out.push(7); i += 2; continue; }
+    if (nx === "b") { out.push(8); i += 2; continue; }
+    if (nx === "f") { out.push(12); i += 2; continue; }
+    if (nx === "v") { out.push(11); i += 2; continue; }
+    if (nx === "\\" || nx === '"' || nx === "'" || nx === "`" || nx === "{" || nx === "}") {
+      out.push(nx.charCodeAt(0)); i += 2; continue;
+    }
+    if (nx === "\n") { i += 2; continue; }
+    if (nx === "\r") { i += (s[i + 2] === "\n" ? 3 : 2); continue; }
+    if (nx === "z") {
+      i += 2;
+      while (i < s.length && /\s/.test(s[i])) i++;
+      continue;
+    }
+    if (nx === "x") {
+      const m = /^[0-9a-fA-F]{1,2}/.exec(s.slice(i + 2));
+      if (m) { out.push(parseInt(m[0], 16)); i += 2 + m[0].length; continue; }
+      out.push(120); i += 2; continue;
+    }
+    if (nx === "u") {
+      const m = /^\{([0-9a-fA-F]+)\}/.exec(s.slice(i + 2));
+      if (m) {
+        const cp = parseInt(m[1], 16);
+        if (cp <= 0x10FFFF) utf8Push(cp, out);
+        i += 2 + m[0].length;
+        continue;
+      }
+      out.push(117); i += 2; continue;
+    }
+    if (/[0-9]/.test(nx)) {
+      let num = "";
+      let j = i + 1;
+      while (j < s.length && num.length < 3 && /[0-9]/.test(s[j])) num += s[j++];
+      out.push(parseInt(num, 10) & 0xFF);
+      i = j;
+      continue;
+    }
+    const cp = s.codePointAt(i + 1);
+    if (cp < 0x80) out.push(cp); else utf8Push(cp, out);
+    i += 1 + (cp > 0xFFFF ? 2 : 1);
+  }
+  return out;
+}
+
+// ---------------- Type / scope analysis (for safe renaming) ----------------
+
+const CONTINUE_TOKENS = new Set([
+  ",", "=", "+", "-", "*", "/", "//", "%", "^", "..", "==", "~=", "<", ">",
+  "<=", ">=", "and", "or", "not", "#", "(", "[", "{", "->", "|", "&", ":",
+  "::", "?", ".", "+=", "-=", "*=", "/=", "%=", "^=", "..="
+]);
+
+const KEYWORD_BREAK = new Set([
+  "return", "local", "if", "for", "while", "repeat", "until", "break",
+  "function", "do", "then", "end", "else", "elseif", "goto"
+]);
+
+function analyze(tokens) {
+  const skip = new Array(tokens.length).fill(false);
+  const typeNames = new Set();
   const locals = new Set();
+  const labels = new Set();
+  const selfShadow = new Set();
+
+  const typeEnd = (start) => {
+    let depth = 0;
+    const CONT = new Set(["|", "&", "->", "?", ",", ":", "<", "(", "[", "{", "="]);
+    for (let i = start; i < tokens.length; i++) {
+      const t = tokens[i];
+      const v = t.val;
+      if (depth === 0) {
+        if ([",", ")", "]", "}", "=", ";"].includes(v)) return i;
+        if (t.type === "kw" && KEYWORD_BREAK.has(v)) return i;
+        if (v === "::") return i;
+        if (i > start && t.nlBefore && !CONT.has(tokens[i - 1].val)) return i;
+      }
+      if (["(", "[", "{", "<"].includes(v)) depth++;
+      else if ([")", "]", "}", ">"].includes(v)) depth = Math.max(0, depth - 1);
+    }
+    return tokens.length;
+  };
+
+  const statementEnd = (start) => {
+    let depth = 0;
+    for (let i = start; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (depth === 0 && i > start) {
+        if (t.val === ";") return i;
+        if (t.nlBefore && !CONTINUE_TOKENS.has(tokens[i - 1].val)) return i;
+      }
+      if (["(", "[", "{"].includes(t.val)) depth++;
+      else if ([")", "]", "}"].includes(t.val)) depth = Math.max(0, depth - 1);
+    }
+    return tokens.length;
+  };
+
+  const markType = (a, b) => {
+    for (let k = a; k < b && k < tokens.length; k++) {
+      skip[k] = true;
+      if (tokens[k].type === "id") typeNames.add(tokens[k].val);
+    }
+  };
+
+  const isStmtStart = (i) => i === 0 || tokens[i].nlBefore ||
+    [";", "end", "then", "do", "else", "::"].includes(tokens[i - 1].val);
+
+  const parseNameList = (j) => {
+    const names = [];
+    while (j < tokens.length) {
+      const t = tokens[j];
+      if (t.val === "...") {
+        j++;
+        if (tokens[j] && tokens[j].val === ":") {
+          const e = typeEnd(j + 1);
+          markType(j + 1, e);
+          j = e;
+        }
+        if (tokens[j] && tokens[j].val === ",") { j++; continue; }
+        break;
+      }
+      if (t.type !== "id") break;
+      if (t.val !== "_" && t.val !== "self") names.push(t.val);
+      j++;
+      if (tokens[j] && tokens[j].val === ":") {
+        const e = typeEnd(j + 1);
+        markType(j + 1, e);
+        j = e;
+      }
+      if (tokens[j] && tokens[j].val === ",") { j++; continue; }
+      break;
+    }
+    return { names, next: j };
+  };
+
   for (let i = 0; i < tokens.length; i++) {
+    if (skip[i]) continue;
     const t = tokens[i];
-    if (t.type !== "kw") continue;
 
-    if (t.val === "local" && tokens[i + 1]?.val === "function" && tokens[i + 2]?.type === "id") {
-      locals.add(tokens[i + 2].val);
-      let j = i + 3;
-      if (tokens[j]?.val === "(") {
-        j++;
-        while (j < tokens.length && tokens[j].val !== ")") {
-          if (tokens[j].type === "id" && tokens[j].val !== "_") locals.add(tokens[j].val);
-          j++;
+    if (t.type === "interp") {
+      for (const part of t.parts) {
+        if (part.type === "expr") {
+          part.tokens = tokenize(part.src);
+          const sub = analyze(part.tokens);
+          part.analysis = sub;
+          for (const n of sub.locals) locals.add(n);
+          for (const n of sub.labels) labels.add(n);
+          for (const n of sub.typeNames) typeNames.add(n);
+          for (const n of sub.selfShadow) selfShadow.add(n);
         }
       }
       continue;
     }
 
-    if (t.val === "local") {
-      let j = i + 1;
-      while (j < tokens.length && tokens[j].type === "id") {
-        if (tokens[j].val !== "_") locals.add(tokens[j].val);
-        j++;
-        if (tokens[j]?.val === ",") j++;
-        else break;
-      }
+    if (t.val === "::" && isStmtStart(i) && tokens[i + 1]?.type === "id" && tokens[i + 2]?.val === "::") {
+      labels.add(tokens[i + 1].val);
+      i += 2;
+      continue;
+    }
+    if (t.type === "kw" && t.val === "goto" && tokens[i + 1]?.type === "id") {
+      labels.add(tokens[i + 1].val);
+      i += 1;
+      continue;
+    }
+    if (t.val === "::") {
+      const e = typeEnd(i + 1);
+      markType(i + 1, e);
+      i = e - 1;
       continue;
     }
 
-    if (t.val === "function") {
-      let j = i + 1;
-      while (j < tokens.length && tokens[j].val !== "(") j++;
-      if (tokens[j]?.val === "(") {
-        j++;
-        while (j < tokens.length && tokens[j].val !== ")") {
-          if (tokens[j].type === "id" && tokens[j].val !== "_") locals.add(tokens[j].val);
-          j++;
+    if (t.type === "id" && t.val === "type" && isStmtStart(i)) {
+      const n1 = tokens[i + 1], n2 = tokens[i + 2];
+      if (n1 && n1.type === "id" && n2 && (n2.val === "=" || n2.val === "<")) {
+        const e = statementEnd(i);
+        markType(i + 1, e);
+        i = e - 1;
+        continue;
+      }
+    }
+
+    if (t.type === "kw" && t.val === "local") {
+      if (tokens[i + 1]?.val === "function") {
+        if (tokens[i + 2]?.type === "id" && tokens[i + 2].val !== "_" && tokens[i + 2].val !== "self") {
+          locals.add(tokens[i + 2].val);
+        }
+        continue;
+      }
+      const { names, next } = parseNameList(i + 1);
+      for (const n of names) locals.add(n);
+      if (tokens[next]?.val === "=") {
+        const e = statementEnd(next + 1);
+        for (const n of names) {
+          for (let k = next + 1; k < e; k++) {
+            if (tokens[k].type === "id" && tokens[k].val === n) { selfShadow.add(n); break; }
+          }
         }
       }
+      i = next - 1;
       continue;
     }
 
-    if (t.val === "for") {
+    if (t.type === "kw" && t.val === "for") {
+      const { names, next } = parseNameList(i + 1);
+      for (const n of names) locals.add(n);
+      i = next - 1;
+      continue;
+    }
+
+    if (t.type === "kw" && t.val === "function") {
       let j = i + 1;
-      while (j < tokens.length && tokens[j].type === "id") {
-        if (tokens[j].val !== "_") locals.add(tokens[j].val);
+      if (tokens[j]?.type === "id") {
         j++;
-        if (tokens[j]?.val === ",") j++;
-        else break;
+        while (tokens[j] && (tokens[j].val === "." || tokens[j].val === ":") && tokens[j + 1]?.type === "id") j += 2;
       }
+      if (tokens[j]?.val === "<") {
+        let d = 0, k = j;
+        for (; k < tokens.length; k++) {
+          if (tokens[k].val === "<") d++;
+          else if (tokens[k].val === ">") { d--; if (d === 0) { k++; break; } }
+          else if (tokens[k].val === ">>") { d -= 2; if (d <= 0) { k++; break; } }
+        }
+        markType(j, k);
+        j = k;
+      }
+      if (tokens[j]?.val === "(") {
+        const { names, next } = parseNameList(j + 1);
+        for (const n of names) locals.add(n);
+        let close = next;
+        while (close < tokens.length && tokens[close].val !== ")") close++;
+        j = close + 1;
+        if (tokens[j]?.val === ":") {
+          const e = typeEnd(j + 1);
+          markType(j + 1, e);
+          j = e;
+        }
+        i = j - 1;
+      }
+      continue;
     }
   }
-  return locals;
+
+  return { skip, typeNames, locals, labels, selfShadow };
 }
+
+function buildRenameMap(analysis, opts, nextName) {
+  const map = new Map();
+  if (!opts.rename) return map;
+  const excluded = new Set([...RESERVED, ...analysis.typeNames, ...analysis.labels, ...analysis.selfShadow]);
+  for (const name of analysis.locals) {
+    if (excluded.has(name)) continue;
+    if (LUA_KEYWORDS.has(name)) continue;
+    if (!map.has(name)) map.set(name, nextName());
+  }
+  return map;
+}
+
+// ---------------- Transform ----------------
 
 function needSpace(prev, curr) {
   if (!prev) return false;
-  const isWord = s => /[a-zA-Z0-9_]/.test(s);
+  const isWord = (s) => /[a-zA-Z0-9_]/.test(s);
   if (isWord(prev[prev.length - 1]) && isWord(curr[0])) return true;
   if (prev === "-" && curr.startsWith("-")) return true;
   if (prev.endsWith(".") && curr.startsWith(".")) return true;
+  if (/[0-9]/.test(prev[prev.length - 1]) && curr.startsWith(".")) return true;
   return false;
+}
+
+function transformTokens(tokens, analysis, ctx) {
+  const skip = analysis.skip;
+  const parts = [];
+  let braceDepth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.val === "{") braceDepth++;
+    else if (t.val === "}") braceDepth = Math.max(0, braceDepth - 1);
+    if (skip[i]) { parts.push(t.text); continue; }
+
+    if (t.type === "str" || t.type === "longstr") {
+      if (!ctx.opts.enc) { parts.push(t.text); continue; }
+      const bytes = decodeBytes(t.raw, t.type === "longstr");
+      const id = ctx.addString(bytes);
+      const idExpr = ctx.opts.num ? obfuscateNumber(String(id), ctx.api.bxor, ctx.api.band) : fmtNum(id);
+      parts.push(`${ctx.decName}(${idExpr})`);
+      continue;
+    }
+
+    if (t.type === "interp") {
+      let s = "`";
+      for (const part of t.parts) {
+        if (part.type === "text") {
+          if (ctx.opts.enc) {
+            const bytes = decodeBytes(part.raw, false);
+            const id = ctx.addString(bytes);
+            const idExpr = ctx.opts.num ? obfuscateNumber(String(id), ctx.api.bxor, ctx.api.band) : fmtNum(id);
+            s += `{${ctx.decName}(${idExpr})}`;
+          } else {
+            s += part.raw;
+          }
+        } else {
+          const subTok = part.tokens || tokenize(part.src);
+          const subAna = part.analysis || analyze(subTok);
+          s += "{" + transformTokens(subTok, subAna, ctx) + "}";
+        }
+      }
+      parts.push(s + "`");
+      continue;
+    }
+
+    if (t.type === "num") {
+      parts.push(ctx.opts.num ? obfuscateNumber(t.val, ctx.api.bxor, ctx.api.band) : t.val);
+      continue;
+    }
+
+    if (t.type === "id") {
+      const name = t.val;
+      const renamed = ctx.renameMap.get(name);
+      if (!renamed) { parts.push(name); continue; }
+      const prev = tokens[i - 1], next = tokens[i + 1];
+      if (prev && (prev.val === "." || prev.val === ":")) { parts.push(name); continue; }
+      if (braceDepth > 0 && prev && (prev.val === "{" || prev.val === ",") && next && next.val === "=") { parts.push(name); continue; }
+      parts.push(renamed);
+      continue;
+    }
+
+    parts.push(t.text);
+  }
+  let body = "";
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0 && needSpace(parts[i - 1], parts[i])) body += " ";
+    body += parts[i];
+  }
+  return body;
 }
 
 function makeB64DecoderLua(fnName, alphaVar, api, nextName) {
@@ -356,14 +734,9 @@ function makeB64DecoderLua(fnName, alphaVar, api, nextName) {
 
 function makeApiAliases(nextName) {
   const api = {
-    sbyte: nextName(),
-    schar: nextName(),
-    tcat: nextName(),
-    bxor: nextName(),
-    bor: nextName(),
-    band: nextName(),
-    lsh: nextName(),
-    rsh: nextName()
+    sbyte: nextName(), schar: nextName(), tcat: nextName(),
+    bxor: nextName(), bor: nextName(), band: nextName(),
+    lsh: nextName(), rsh: nextName()
   };
   const decl =
     `local ${api.sbyte}=string.byte;` +
@@ -380,12 +753,8 @@ function makeApiAliases(nextName) {
 // === LAYER 1 & 2: SOURCE-LEVEL OBFUSCATION ===
 function obfuscateSource(src, opts, nextName) {
   const tokens = tokenize(src);
-  const renameMap = new Map();
-  if (opts.rename) {
-    for (const name of collectLocalNames(tokens)) {
-      renameMap.set(name, nextName());
-    }
-  }
+  const analysis = analyze(tokens);
+  const renameMap = buildRenameMap(analysis, opts, nextName);
 
   const { api, decl: apiDecl } = makeApiAliases(nextName);
   const alpha = makeShuffledAlphabet();
@@ -399,60 +768,26 @@ function obfuscateSource(src, opts, nextName) {
   const poolVar = nextName(), mapVar = nextName(), decVar = nextName();
   const keyVar = nextName(), cacheVar = nextName();
 
-  function addString(rawStr) {
-    const plain = unescapeLuaStr(rawStr);
-    if (strIdMap.has(plain)) return strIdMap.get(plain);
-    const bytes = new TextEncoder().encode(plain);
-    const enc = Array.from(bytes, (b, idx) => {
-      const k = keyBytes[idx % keyBytes.length];
-      return ((b ^ k) + (idx * step + salt)) & 255;
-    });
+  function addString(bytes) {
+    const key = bytes.join(",");
+    if (strIdMap.has(key)) return strIdMap.get(key);
+    const enc = bytes.map((b, idx) => ((b ^ keyBytes[idx % keyBytes.length]) + (idx * step + salt)) & 255);
     const logicalId = rawPool.length + 1;
     rawPool.push({ logicalId, lit: `"${encodeCustomB64(enc, alpha)}"` });
-    strIdMap.set(plain, logicalId);
+    strIdMap.set(key, logicalId);
     return logicalId;
   }
 
-  const parts = [];
-  let braceDepth = 0;
-
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    const prev = tokens[i - 1];
-    const next = tokens[i + 1];
-
-    if (t.val === "{") braceDepth++;
-    if (t.val === "}") braceDepth = Math.max(0, braceDepth - 1);
-
-    let out = t.val;
-    if (t.type === "str" && opts.enc && t.raw.length > 0) {
-      const id = addString(t.raw);
-      out = `${decVar}(${opts.num ? obfuscateNumber(String(id), api.bxor, api.band) : fmtNum(id)})`;
-    } else if (t.type === "num" && opts.num) {
-      out = obfuscateNumber(t.val, api.bxor, api.band);
-    } else if (t.type === "id" && opts.rename && renameMap.has(t.val)) {
-      const isField = prev && (prev.val === "." || prev.val === ":");
-      const isTableKey = braceDepth > 0 && prev && (prev.val === "{" || prev.val === ",") && next && next.val === "=";
-      if (!isField && !isTableKey) out = renameMap.get(t.val);
-    }
-    parts.push(out);
-  }
-
-  let body = "";
-  for (let i = 0; i < parts.length; i++) {
-    if (i > 0 && needSpace(parts[i - 1], parts[i])) body += " ";
-    body += parts[i];
-  }
+  const ctx = { renameMap, addString, opts, api, decName: decVar };
+  const body = transformTokens(tokens, analysis, ctx);
 
   let header = apiDecl;
   if (opts.enc && rawPool.length > 0) {
     const shuffled = shuffle(rawPool);
     const remap = new Array(rawPool.length);
-    shuffled.forEach((item, idx) => {
-      remap[item.logicalId - 1] = idx + 1;
-    });
+    shuffled.forEach((item, idx) => { remap[item.logicalId - 1] = idx + 1; });
 
-    const keyExpr = keyBytes.map(k => {
+    const keyExpr = keyBytes.map((k) => {
       const m = randInt(1, 250);
       return `${api.bxor}(${fmtNum(k ^ m)},${fmtNum(m)})`;
     }).join(",");
@@ -462,7 +797,7 @@ function obfuscateSource(src, opts, nextName) {
       `local ${alphaVar}="${alpha}";` +
       makeB64DecoderLua(b64Fn, alphaVar, api, nextName) +
       `local ${keyVar}={${keyExpr}};` +
-      `local ${poolVar}={${shuffled.map(x => x.lit).join(",")}};` +
+      `local ${poolVar}={${shuffled.map((x) => x.lit).join(",")}};` +
       `local ${mapVar}={${remap.map(fmtNum).join(",")}};` +
       `local ${cacheVar}={};` +
       `local function ${decVar}(${p1})` +
@@ -480,7 +815,7 @@ function obfuscateSource(src, opts, nextName) {
   }
 
   const d1 = nextName(), d2 = nextName(), d3 = nextName();
-  const junk = `local ${d1}=${fmtNum(randInt(10,99))};local ${d2}=${fmtNum(randInt(10,99))};if ${d1}>${fmtNum(randInt(200,900))} then local ${d3}=${d1}*${d2} end;`;
+  const junk = `local ${d1}=${fmtNum(randInt(10, 99))};local ${d2}=${fmtNum(randInt(10, 99))};if ${d1}>${fmtNum(randInt(200, 900))} then local ${d3}=${d1}*${d2} end;`;
   return `return(function(...)${junk}${header}${body} end)(...)`;
 }
 
@@ -514,39 +849,30 @@ function wrapInVM(luaPayload, nextName) {
   }
   const shuffledChunks = shuffle(chunks);
   const chunkOrder = new Array(chunks.length);
-  shuffledChunks.forEach((c, idx) => {
-    chunkOrder[c.id - 1] = idx + 1;
-  });
+  shuffledChunks.forEach((c, idx) => { chunkOrder[c.id - 1] = idx + 1; });
 
   const stPool = shuffle(Array.from({ length: 120 }, (_, i) => i + 10));
-  const S_ASSEMBLE = stPool[0];
-  const S_JUNK1    = stPool[1];
-  const S_VERIFY   = stPool[2];
-  const S_KEY      = stPool[3];
-  const S_JUNK2    = stPool[4];
-  const S_DECODE   = stPool[5];
-  const S_JUNK3    = stPool[6];
-  const S_EXEC     = stPool[7];
-  const S_DONE     = stPool[8];
+  const S_ASSEMBLE = stPool[0], S_JUNK1 = stPool[1], S_VERIFY = stPool[2], S_KEY = stPool[3];
+  const S_JUNK2 = stPool[4], S_DECODE = stPool[5], S_JUNK3 = stPool[6], S_EXEC = stPool[7], S_DONE = stPool[8];
 
   const vAlpha = nextName(), vB64 = nextName(), vChunks = nextName(), vOrder = nextName();
   const vState = nextName(), vStack = nextName(), vKey = nextName(), vOut = nextName();
-  const vSum = nextName(), vLoad = nextName(), vI = nextName(), vB = nextName();
+  const vLoad = nextName(), vI = nextName(), vB = nextName(), vSum = nextName();
   const vD = nextName(), vT = nextName(), vBuf = nextName(), vFn = nextName(), vErr = nextName();
 
-  const keyExpr = vmKey.map(k => {
+  const keyExpr = vmKey.map((k) => {
     const m = randInt(1, 250);
     return `${api.bxor}(${fmtNum(k ^ m)},${fmtNum(m)})`;
   }).join(",");
 
   const handlers = [
     `if ${vState}==${fmtNum(S_ASSEMBLE)} then local ${vBuf}={};for ${vI}=1,#${vOrder} do ${vBuf}[${vI}]=${vChunks}[${vOrder}[${vI}]]end;${vStack}[1]=${vB64}(${api.tcat}(${vBuf}));${vStack}[2]={};${vState}=${fmtNum(S_JUNK1)}`,
-    `elseif ${vState}==${fmtNum(S_JUNK1)} then ${vStack}[9]=${api.bxor}(${fmtNum(randInt(10,999))},${fmtNum(randInt(10,999))});${vState}=${fmtNum(S_VERIFY)}`,
+    `elseif ${vState}==${fmtNum(S_JUNK1)} then ${vStack}[9]=${api.bxor}(${fmtNum(randInt(10, 999))},${fmtNum(randInt(10, 999))});${vState}=${fmtNum(S_VERIFY)}`,
     `elseif ${vState}==${fmtNum(S_VERIFY)} then local ${vSum}=0;local ${vD}=${vStack}[1];for ${vI}=1,#${vD} do ${vSum}=(${vSum}+${api.sbyte}(${vD},${vI})*(((${vI}-1)%13)+1))%0xFFF1 end;if ${vSum}~=${fmtNum(checksum)} then ${vState}=${fmtNum(S_DONE)} else ${vState}=${fmtNum(S_KEY)} end`,
     `elseif ${vState}==${fmtNum(S_KEY)} then ${vKey}={${keyExpr}};${vState}=${fmtNum(S_JUNK2)}`,
-    `elseif ${vState}==${fmtNum(S_JUNK2)} then ${vStack}[10]=(${fmtNum(randInt(2,9))}*${fmtNum(randInt(10,99))})-${fmtNum(randInt(1,50))};${vState}=${fmtNum(S_DECODE)}`,
+    `elseif ${vState}==${fmtNum(S_JUNK2)} then ${vStack}[10]=(${fmtNum(randInt(2, 9))}*${fmtNum(randInt(10, 99))})-${fmtNum(randInt(1, 50))};${vState}=${fmtNum(S_DECODE)}`,
     `elseif ${vState}==${fmtNum(S_DECODE)} then local ${vD}=${vStack}[1];local ${vT}=${vStack}[2];for ${vI}=1,#${vD} do local ${vB}=(${api.sbyte}(${vD},${vI})-((${vI}-1)*${fmtNum(vStep)}+${fmtNum(vSalt)}))%256;${vT}[${vI}]=${api.schar}(${api.bxor}(${vB},${vKey}[((${vI}-1)%#${vKey})+1]))end;${vOut}=${api.tcat}(${vT});${vState}=${fmtNum(S_JUNK3)}`,
-    `elseif ${vState}==${fmtNum(S_JUNK3)} then ${vStack}[11]=${api.band}(${api.bor}(${fmtNum(randInt(1,255))},${fmtNum(randInt(1,255))}),0xFF);${vState}=${fmtNum(S_EXEC)}`,
+    `elseif ${vState}==${fmtNum(S_JUNK3)} then ${vStack}[11]=${api.band}(${api.bor}(${fmtNum(randInt(1, 255))},${fmtNum(randInt(1, 255))}),0xFF);${vState}=${fmtNum(S_EXEC)}`,
     `elseif ${vState}==${fmtNum(S_EXEC)} then local ${vLoad}=(loadstring or load);if not ${vLoad} then error("VM error") end;local ${vFn},${vErr}=${vLoad}(${vOut});if not ${vFn} then error(${vErr}) end;${vState}=${fmtNum(S_DONE)};return ${vFn}(...)`
   ];
 
@@ -558,7 +884,7 @@ function wrapInVM(luaPayload, nextName) {
       apiDecl +
       `local ${vAlpha}="${alpha}";` +
       makeB64DecoderLua(vB64, vAlpha, api, nextName) +
-      `local ${vChunks}={${shuffledChunks.map(c => `"${c.str}"`).join(",")}};` +
+      `local ${vChunks}={${shuffledChunks.map((c) => `"${c.str}"`).join(",")}};` +
       `local ${vOrder}={${chunkOrder.map(fmtNum).join(",")}};` +
       `local ${vStack}={};` +
       `local ${vKey};` +
@@ -607,6 +933,34 @@ function bigRows(word) {
   return rows;
 }
 
+function breakStatements(src) {
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < src.length && src[j] !== c) {
+        if (src[j] === "\\") j += 2; else j++;
+      }
+      j = Math.min(src.length, j + 1);
+      out += src.slice(i, j); i = j; continue;
+    }
+    if (c === "[") {
+      const m = /^\[(=*)\[/.exec(src.slice(i));
+      if (m) {
+        const close = "]" + m[1] + "]";
+        const e = src.indexOf(close, i + m[0].length);
+        const end = e < 0 ? src.length : e + close.length;
+        out += src.slice(i, end); i = end; continue;
+      }
+    }
+    if (c === ";") { out += ";\n"; i++; continue; }
+    out += c; i++;
+  }
+  return out;
+}
+
 document.getElementById("run").onclick = () => {
   const src = document.getElementById("input").value;
   if (!src.trim()) return;
@@ -625,7 +979,7 @@ document.getElementById("run").onclick = () => {
     result = wrapInVM(result, nextName);
   }
   if (!opts.minify) {
-    result = result.replace(/;/g, ";\n");
+    result = breakStatements(result);
   }
 
   document.getElementById("result").hidden = false;
