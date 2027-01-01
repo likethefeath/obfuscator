@@ -784,7 +784,7 @@ const VM_OPS = [
   "SELF","POP","DUP","CALL","CALLV","RETURN","RETURNTOP","JMP","JMPF","ANDJ","ORJ",
   "NOT","NEG","LEN","BNOT","ADD","SUB","MUL","DIV","IDIV","MOD","POW","CONCAT",
   "EQ","NE","LT","LE","GT","GE","BAND","BOR","BXOR","SHL","SHR","CLOSURE",
-  "VARARG","VARARGTOP","SETLIST","MARK","TOSTRING","TFORPREP"
+  "VARARG","VARARGTOP","SETLIST","MARK","TOSTRING","TFORPREP","JUNK"
 ];
 const VM_BINOPS = {
   "+":"ADD","-":"SUB","*":"MUL","/":"DIV","//":"IDIV","%":"MOD","^":"POW",
@@ -1340,6 +1340,9 @@ function vmNewCtx(parent) {
 }
 
 function vmEmit(ctx, op, a = 0, b = 0) {
+  if (op !== "JUNK" && Math.random() < 0.03) {
+    ctx.code.push({ op: "JUNK", a: randInt(0, 255), b: randInt(0, 255) });
+  }
   ctx.code.push({ op, a, b });
   return ctx.code.length - 1;
 }
@@ -1990,13 +1993,65 @@ function wrapInVM(src, nextName) {
     if (strIdMap.has(key)) return strIdMap.get(key);
     const enc = bytes.map((b, idx) => ((b ^ keyBytes[idx % keyBytes.length]) + (idx * step + salt)) & 255);
     const logicalId = rawPool.length + 1;
-    rawPool.push({ logicalId, lit: `"${encodeCustomB64(enc, alpha)}"` });
+    const b64 = encodeCustomB64(enc, alpha);
+    rawPool.push({ logicalId, lit: `"${b64}"`, b64 });
     strIdMap.set(key, logicalId);
     return logicalId;
   }
 
   const ast = luauParse(src);
   const compiled = vmCompile(ast, addString);
+
+  // ---- self-test program: runs before payload; detects interpreter tampering ----
+  const ST_SRC = [
+    "local function mix(a, b) return (a * 31 + b) % 1000003 end",
+    "local acc = 7",
+    "for i = 1, 25 do acc = mix(acc, i) end",
+    "local t = {10, 20, 30, x = 5}",
+    "t[1] = t[1] + t.x",
+    "local function mk(n) return function(k) return n * k end end",
+    "acc = mix(acc, t[1] * mk(3)(4))",
+    "local s = \"ab\" .. \"cd\" .. tostring(acc % 97)",
+    "acc = mix(acc, #s)",
+    "acc = acc + (5 // 2) + (2 ^ 5) + (17 % 5)",
+    "if acc > 999999 then acc = acc // 7 end",
+    "local sum = 0",
+    "for _, v in {3, 4, 5} do sum += v end",
+    "acc = mix(acc, sum)",
+    "local obj = {v = 9}",
+    "function obj:get() return self.v end",
+    "acc = mix(acc, obj:get() + select(\"#\", 1, 2, 3))",
+    "return acc",
+  ].join("\n");
+  const stCompiled = vmCompile(luauParse(ST_SRC), addString);
+  const stProtoOffset = compiled.protos.length;
+  const stConstOffset = compiled.constList.length;
+  for (const c of stCompiled.constList) compiled.constList.push(c);
+  for (const pr of stCompiled.protos) {
+    for (const ins of pr.ctx.code) {
+      if (ins.op === "CLOSURE") ins.a += stProtoOffset;
+      else if (["LOADK", "GETGLOBAL", "SETGLOBAL", "GETFIELD", "SETFIELD", "SELF"].includes(ins.op)) ins.a += stConstOffset;
+    }
+    compiled.protos.push(pr);
+  }
+  const stEntry = stCompiled.entryIdx + stProtoOffset;
+  // expected value mirrors the Lua selftest exactly (verified against Luau)
+  const stExpect = (() => {
+    let acc = 7;
+    const mix = (a, b) => (a * 31 + b) % 1000003;
+    for (let i = 1; i <= 25; i++) acc = mix(acc, i);
+    const t1 = 10 + 5;
+    const mk = (n) => (k) => n * k;
+    acc = mix(acc, t1 * mk(3)(4));
+    const s = "ab" + "cd" + String(acc % 97);
+    acc = mix(acc, s.length);
+    acc = acc + Math.floor(5 / 2) + Math.pow(2, 5) + (17 % 5);
+    if (acc > 999999) acc = Math.floor(acc / 7);
+    acc = mix(acc, 3 + 4 + 5);
+    acc = mix(acc, 9 + 3);
+    return acc;
+  })();
+
   const { protos, entryIdx, constList } = compiled;
 
   // ---- constants ----
@@ -2012,16 +2067,26 @@ function wrapInVM(src, nextName) {
     else kstEntries.push(`[${i + 1}]=${c.id}`);
   }
 
-  // ---- opcode map ----
-  const opNums = shuffle(Array.from({ length: VM_OPS.length }, (_, i) => i + 1));
+  // ---- opcode map (canonical + random alias opcodes) ----
+  const ALIAS_POOL = VM_OPS.filter((o) => o !== "JUNK");
+  const aliasTargets = shuffle(ALIAS_POOL.slice()).slice(0, 10);
+  const totalOpNums = VM_OPS.length + aliasTargets.length;
+  const allOpNums = shuffle(Array.from({ length: totalOpNums }, (_, i) => i + 1));
   const opNum = {};
-  VM_OPS.forEach((name, i) => { opNum[name] = opNums[i]; });
+  VM_OPS.forEach((name, i) => { opNum[name] = allOpNums[i]; });
+  const aliasNum = {};
+  aliasTargets.forEach((name, i) => { aliasNum[name] = allOpNums[VM_OPS.length + i]; });
 
-  // ---- encode protos ----
+  // ---- encode protos (rolling LCG keystream per instruction) ----
   const protoLits = [];
   for (const proto of protos) {
     const code = proto.ctx.code;
-    const keys = [randInt(0, 255), randInt(0, 65535), randInt(0, 65535)];
+    const kop = randInt(0, 255), ka = randInt(0, 65535), kb = randInt(0, 65535);
+    const m1 = (randInt(3, 250) | 1) % 256, c1 = randInt(0, 255), o1 = randInt(0, 255);
+    const m2 = (randInt(3, 65533) | 1) % 65536, c2 = randInt(0, 65535), o2 = randInt(0, 65535);
+    const m3 = (randInt(3, 65533) | 1) % 65536, c3 = randInt(0, 65535), o3 = randInt(0, 65535);
+    const keys = [kop, ka, kb, m1, c1, o1, m2, c2, o2, m3, c3, o3];
+    let s1 = o1, s2 = o2, s3 = o3;
     const bytes = [];
     for (let i = 0; i < code.length; i++) {
       const ins = code[i];
@@ -2030,14 +2095,21 @@ function wrapInVM(src, nextName) {
         const off = a - (i + 1);
         a = ((off % 65536) + 65536) % 65536;
       }
-      const eo = (opNum[ins.op] + keys[0]) % 256;
-      const ea = (((a % 65536) + 65536) % 65536 + keys[1]) % 65536;
-      const eb = (((b % 65536) + 65536) % 65536 + keys[2]) % 65536;
+      const useAlias = aliasNum[ins.op] !== undefined && Math.random() < 0.5;
+      const target = useAlias ? aliasNum[ins.op] : opNum[ins.op];
+      s1 = (s1 * m1 + c1) % 256;
+      s2 = (s2 * m2 + c2) % 65536;
+      s3 = (s3 * m3 + c3) % 65536;
+      const eo = (target + kop + s1) % 256;
+      const ea = (((a % 65536) + 65536) % 65536 + ka + s2) % 65536;
+      const eb = (((b % 65536) + 65536) % 65536 + kb + s3) % 65536;
       bytes.push(eo, ea & 255, Math.floor(ea / 256) & 255, eb & 255, Math.floor(eb / 256) & 255);
     }
     let sum = 0;
     for (let i = 0; i < bytes.length; i++) sum = (sum + bytes[i] * ((i % 17) + 1)) % 65521;
     const b64 = encodeCustomB64(bytes, alpha);
+    proto.k = keys; proto.s = sum;
+    proto.u = proto.upvals.map((u) => (u.from === "loc" ? [1, u.slot] : [2, u.idx]));
     const ups = proto.upvals.map((u) => (u.from === "loc" ? `{1,${u.slot}}` : `{2,${u.idx}}`)).join(",");
     protoLits.push(
       `{n=${proto.maxSlot},p=${proto.nparams || 0},v=${proto.isVararg ? "true" : "false"},` +
@@ -2075,11 +2147,39 @@ function wrapInVM(src, nextName) {
         `end;`
       : `local function @@dec@@(p1) return "" end;`);
 
+  // ---- global integrity checksum (shuffled pool + keys + constants + proto metadata) ----
+  const gsumExpect = (() => {
+    let h = 0;
+    const mx = (v) => { h = (h * 33 + v) % 65521; };
+    for (const p of shuffledPool) {
+      const b = p.b64;
+      for (let i = 0; i < b.length; i++) mx(b.charCodeAt(i));
+    }
+    for (const k of keyBytes) mx(k % 65521);
+    for (const c of compiled.constList) {
+      if (c.kind === "bool") mx(c.value ? 101 : 202);
+      else {
+        const v = c.kind === "str" ? c.id : c.value;
+        mx(Math.floor(v) % 65521);
+        mx(Math.floor((v % 1) * 1000003) % 65521);
+      }
+    }
+    for (const pr of protos) {
+      mx((pr.maxSlot || 0) % 65521);
+      mx((pr.nparams || 0) % 65521);
+      mx(pr.isVararg ? 1 : 2);
+      for (const k of pr.k) mx(k % 65521);
+      mx(pr.s % 65521);
+      for (const d of pr.u) { mx(d[0]); mx(d[1] % 65521); }
+    }
+    return h;
+  })();
+
   // ---- interpreter template ----
   let tpl = `
 local @@G@@ = (getfenv and (getfenv(1) or getfenv(0))) or _G
 local @@NF@@ = @@G@@["next"] or next
-local @@tunp@@, @@tsel@@, @@ts@@ = table.unpack or unpack, select, tostring
+local @@tunp@@, @@tsel@@, @@ts@@, @@cp@@ = table.unpack or unpack, select, tostring, pcall
 local function @@pk@@(...) return {n=@@tsel@@("#",...), ...} end
 ${poolHeader}
 local @@kt@@={${ktEntries.join(",")}}
@@ -2094,13 +2194,17 @@ local function @@loadp@@(ci)
 	for i=1,#raw do s=(s+@@sbyte@@(raw,i)*(((i-1)%17)+1))%65521 end
 	if s~=p.s then error("!") end
 	local c={}
-	local kop,ka,kb=p.k[1],p.k[2],p.k[3]
+	local kop,ka,kb,m1,c1,o1,m2,c2,o2,m3,c3,o3=p.k[1],p.k[2],p.k[3],p.k[4],p.k[5],p.k[6],p.k[7],p.k[8],p.k[9],p.k[10],p.k[11],p.k[12]
+	local s1,s2,s3=o1,o2,o3
 	local j=1
 	for i=1,#raw,5 do
+		s1=(s1*m1+c1)%256
+		s2=(s2*m2+c2)%65536
+		s3=(s3*m3+c3)%65536
 		local eo,ea0,ea1,eb0,eb1=@@sbyte@@(raw,i,i+4)
-		c[j]=(eo-kop)%256
-		c[j+1]=((ea0+ea1*256)-ka)%65536
-		c[j+2]=((eb0+eb1*256)-kb)%65536
+		c[j]=(eo-kop-s1)%256
+		c[j+1]=((ea0+ea1*256)-ka-s2)%65536
+		c[j+2]=((eb0+eb1*256)-kb-s3)%65536
 		c[j+3]=0
 		j=j+4
 	end
@@ -2120,8 +2224,9 @@ local @@run@@
 	local code=p.c
 	local va={...}
 	local nva=@@tsel@@("#",...)
+	local vp=p.p or 0
 	local slots={}
-	for i=1,(p.p or 0) do slots[i-1]={v=va[i]} end
+	for i=1,vp do slots[i-1]={v=va[i]} end
 	local st={}
 	local sp=0
 	local pc=1
@@ -2134,6 +2239,33 @@ local @@run@@
 		<HANDLERS>
 	end
 end
+local function @@GSUM@@()
+	local h=0
+	local function mx(v) h=(h*33+v)%65521 end
+	for i=1,#@@poolv@@ do local s=@@poolv@@[i]; for j=1,#s do mx(@@sbyte@@(s,j)) end end
+	for i=1,#@@keyv@@ do mx(@@keyv@@[i]%65521) end
+	for i=1,KN do local v=@@kt@@[i]; if v==nil then v=@@kst@@[i] end; if v==true then mx(101) elseif v==false then mx(202) else mx(math.floor(v)%65521); mx(math.floor((v%1)*1000003)%65521) end end
+	for i=1,#@@protos@@ do local p=@@protos@@[i]; mx((p.n or 0)%65521); mx((p.p or 0)%65521); mx(p.v and 1 or 2); for j=1,#p.k do mx(p.k[j]%65521) end; mx(p.s%65521); for j=1,#p.u do local d=p.u[j]; mx(d[1]); mx(d[2]%65521) end end
+	return h
+end
+local function @@EP@@()
+	if @@sbyte@@("A",1)~=65 then return false end
+	if @@schar@@(66)~="B" then return false end
+	if @@tcat@@({"a","b"})~="ab" then return false end
+	if @@tsel@@("#",1,2,3)~=3 then return false end
+	if @@ts@@(12)~="12" then return false end
+	local u1,u2=@@tunp@@({4,5},1,2)
+	if u1~=4 or u2~=5 then return false end
+	if @@bxor@@(5,3)~=6 or @@band@@(6,3)~=2 or @@bor@@(1,2)~=3 or @@lsh@@(1,3)~=8 or @@rsh@@(8,2)~=2 then return false end
+	local ok,v=@@cp@@(function() return 7 end)
+	if not ok or v~=7 then return false end
+	return true
+end
+if not @@EP@@() then error("!") end
+if @@GSUM@@()~=GSUM_EXPECT then error("!") end
+local @@stok@@,@@stres@@=@@cp@@(@@run@@,SELF_TEST,{})
+if not @@stok@@ or @@stres@@~=SELF_EXPECT then error("!") end
+if @@GSUM@@()~=GSUM_EXPECT then error("!") end
 return @@run@@(ENTRY, {}, ...)
 `;
 
@@ -2182,17 +2314,27 @@ return @@run@@(ENTRY, {}, ...)
   H.push(["SHL", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@lsh@@(x,y)"]);
   H.push(["SHR", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@rsh@@(x,y)"]);
   H.push(["CLOSURE", "local p2=@@protos@@[a];local ups={};for j=1,#p2.u do local d=p2.u[j];if d[1]==1 then ups[j-1]=slots[d[2]] else ups[j-1]=up[d[2]] end end;sp=sp+1;local ci2=a;st[sp]=function(...) return @@run@@(ci2,ups,...) end"]);
-  H.push(["VARARG", "for j=1,a do sp=sp+1;st[sp]=va[j] end"]);
-  H.push(["VARARGTOP", "for j=1,nva do sp=sp+1;st[sp]=va[j] end"]);
+  H.push(["VARARG", "for j=1,a do sp=sp+1;st[sp]=va[vp+j] end"]);
+  H.push(["VARARGTOP", "for j=vp+1,nva do sp=sp+1;st[sp]=va[j] end"]);
   H.push(["SETLIST", "local m=sp;while st[m]~=@@MRK@@ do m=m-1 end;local t=slots[a].v;local ix=b;for j=m+1,sp do t[ix]=st[j];ix=ix+1 end;sp=m-1"]);
   H.push(["MARK", "sp=sp+1;st[sp]=@@MRK@@"]);
   H.push(["TOSTRING", "st[sp]=@@ts@@(st[sp])"]);
+  H.push(["JUNK", "local _=(a*3+b)%11"]);
   H.push(["TFORPREP", "if type(slots[a].v)==\"table\" then slots[a+1].v=slots[a].v;slots[a+2].v=nil;slots[a].v=@@NF@@ end"]);
 
-  const shuffledH = shuffle(H);
-  const chain = shuffledH.map(([op, body], i) => `${i ? "elseif" : "if"} op==${opNum[op]} then ${body} `).join("") + "else error(\"!\") end";
+  const bodyOf = {};
+  for (const [op, body] of H) bodyOf[op] = body;
+  const chainEntries = [];
+  for (const [op, body] of H) chainEntries.push([opNum[op], body]);
+  for (const op of aliasTargets) chainEntries.push([aliasNum[op], bodyOf[op]]);
+  shuffle(chainEntries);
+  const chain = chainEntries.map(([num, body], i) => `${i ? "elseif" : "if"} op==${num} then ${body} `).join("") + "else error(\"!\") end";
   tpl = tpl.replace("<HANDLERS>", chain);
   tpl = tpl.replace("ENTRY", String(entryIdx));
+  tpl = tpl.replace(/\bKN\b/g, String(compiled.constList.length));
+  tpl = tpl.replace(/\bGSUM_EXPECT\b/g, String(gsumExpect));
+  tpl = tpl.replace(/\bSELF_TEST\b/g, String(stEntry));
+  tpl = tpl.replace(/\bSELF_EXPECT\b/g, String(stExpect));
 
   const subst = makeSubst(nextName, {
     sbyte: api.sbyte, schar: api.schar, tcat: api.tcat,
@@ -2316,6 +2458,10 @@ document.getElementById("run").onclick = () => {
   let result = obfuscateSource(src, opts, nextName);
   if (opts.vm) {
     result = wrapInVM(result, nextName);
+    const nestEl = document.getElementById("optNest");
+    if (!nestEl || nestEl.checked) {
+      result = wrapInVM(result, nextName);
+    }
   }
   if (opts.minify) {
     result = minifyLua(result);
