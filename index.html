@@ -11,7 +11,11 @@
 <h1>Vajesty Obfus</h1>
 <div class="frame">
   <div class="top">
-    <textarea id="input" placeholder="Tempel script Luau di sini..."></textarea>
+    <textarea id="input" placeholder="Tempel script Luau di sini... atau pilih file .lua di bawah"></textarea>
+    <div class="row">
+      <label class="filebtn">Pilih file .lua<input type="file" id="fileInput" accept=".lua,.luau,.txt" hidden></label>
+      <span class="stat" id="fileName">Belum ada file — tempel script atau pilih file .lua</span>
+    </div>
     <div class="row">
       <label><input type="checkbox" id="optEnc" checked> String Pool + Base64 Cipher</label>
       <label><input type="checkbox" id="optRen" checked> Acak Variabel & Fungsi</label>
@@ -23,6 +27,7 @@
   </div>
   <div id="result" class="result" hidden>
     <div class="row">
+      <button id="download">Download .lua</button>
       <button id="copy">Salin</button>
       <span class="stat" id="stat"></span>
     </div>

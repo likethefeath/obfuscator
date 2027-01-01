@@ -2331,3 +2331,55 @@ document.getElementById("copy").onclick = async () => {
     stat.textContent = "Gagal menyalin otomatis, tekan Ctrl+C.";
   }
 };
+
+// ---- file upload + download (.vajes.lua) ----
+let loadedName = "";
+
+function baseName(fileName) {
+  const parts = String(fileName || "").split(/[\\/]/);
+  const last = parts[parts.length - 1] || "";
+  return last.replace(/\.(lua|luau|txt)$/i, "");
+}
+
+function downloadedName() {
+  const base = baseName(loadedName) || "script";
+  return base + ".vajes.lua";
+}
+
+document.getElementById("fileInput").onchange = (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("input").value = String(reader.result || "");
+    loadedName = file.name;
+    document.getElementById("fileName").textContent = file.name + " (siap diobfuscate)";
+    document.getElementById("stat").textContent = "File dimuat: " + file.name;
+    document.getElementById("result").hidden = true;
+  };
+  reader.onerror = () => {
+    document.getElementById("fileName").textContent = "Gagal membaca file.";
+  };
+  reader.readAsText(file);
+};
+
+document.getElementById("download").onclick = () => {
+  const out = document.getElementById("output");
+  const stat = document.getElementById("stat");
+  const text = out.value || "";
+  if (!text) {
+    stat.textContent = "Belum ada hasil untuk diunduh. Klik Obfuscate dulu.";
+    return;
+  }
+  const name = downloadedName();
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  stat.textContent = "Diunduh sebagai " + name;
+};
