@@ -35,7 +35,7 @@
       <label><input type="checkbox" id="optEnc" checked> String Pool + Base64 Cipher</label>
       <label><input type="checkbox" id="optRen" checked> Acak Variabel & Fungsi</label>
       <label><input type="checkbox" id="optNum" checked> Obfuscate Angka (Hex/Bin)</label>
-      <label><input type="checkbox" id="optVm" checked> VM v2 + Anti-Tamper</label>
+      <label><input type="checkbox" id="optVm" checked> Bytecode VM + Anti-Tamper</label>
       <label><input type="checkbox" id="optMin" checked> Minify 1 Baris</label>
       <button id="run">Obfuscate</button>
     </div>
@@ -433,6 +433,8 @@ function analyze(tokens) {
   const selfShadow = new Set();
 
   const typeEnd = (start) => {
+    const ge = (typeof luauSkipTypeExpr === "function") ? luauSkipTypeExpr(tokens, start) : start;
+    if (ge > start) return ge;
     let depth = 0;
     const CONT = new Set(["|", "&", "->", "?", ",", ":", "<", "(", "[", "{", "="]);
     for (let i = start; i < tokens.length; i++) {
@@ -442,7 +444,7 @@ function analyze(tokens) {
         if ([",", ")", "]", "}", "=", ";"].includes(v)) return i;
         if (t.type === "kw" && KEYWORD_BREAK.has(v)) return i;
         if (v === "::") return i;
-        if (i > start && t.nlBefore && !CONT.has(tokens[i - 1].val)) return i;
+        if (i > start && t.nlBefore && !CONT.has(tokens[i - 1].val) && !CONT.has(v)) return i;
       }
       if (["(", "[", "{", "<"].includes(v)) depth++;
       else if ([")", "]", "}", ">"].includes(v)) depth = Math.max(0, depth - 1);
@@ -456,7 +458,7 @@ function analyze(tokens) {
       const t = tokens[i];
       if (depth === 0 && i > start) {
         if (t.val === ";") return i;
-        if (t.nlBefore && !CONTINUE_TOKENS.has(tokens[i - 1].val)) return i;
+        if (t.nlBefore && !CONTINUE_TOKENS.has(tokens[i - 1].val) && !CONTINUE_TOKENS.has(t.val)) return i;
       }
       if (["(", "[", "{"].includes(t.val)) depth++;
       else if ([")", "]", "}"].includes(t.val)) depth = Math.max(0, depth - 1);
@@ -539,12 +541,17 @@ function analyze(tokens) {
     }
 
     if (t.type === "id" && t.val === "type" && isStmtStart(i)) {
-      const n1 = tokens[i + 1], n2 = tokens[i + 2];
-      if (n1 && n1.type === "id" && n2 && (n2.val === "=" || n2.val === "<")) {
-        const e = statementEnd(i);
-        markType(i + 1, e);
-        i = e - 1;
-        continue;
+      const n1 = tokens[i + 1];
+      if (n1 && n1.type === "id") {
+        let j = i + 2;
+        if (tokens[j] && tokens[j].val === "<") j = luauSkipAngles(tokens, j);
+        if (tokens[j] && tokens[j].val === "=") {
+          const ge = (typeof luauSkipTypeExpr === "function") ? luauSkipTypeExpr(tokens, j + 1) : j + 1;
+          const e = ge > j + 1 ? ge : statementEnd(i);
+          markType(i + 1, e);
+          i = e - 1;
+          continue;
+        }
       }
     }
 
@@ -819,80 +826,1434 @@ function obfuscateSource(src, opts, nextName) {
   return `return(function(...)${junk}${header}${body} end)(...)`;
 }
 
-// === LAYER 3: POLYMORPHIC VM v2 (CONTROL-FLOW FLATTENING + CHUNKED BASE64) ===
-function wrapInVM(luaPayload, nextName) {
-  const { api, decl: apiDecl } = makeApiAliases(nextName);
-  const bytes = new TextEncoder().encode(luaPayload);
-  const alpha = makeShuffledAlphabet();
-  const vmKey = Array.from({ length: randInt(16, 26) }, () => randInt(1, 254));
-  const vSalt = randInt(13, 113);
-  const vStep = randInt(3, 19);
 
-  const encBytes = Array.from(bytes, (b, i) => {
-    const k = vmKey[i % vmKey.length];
-    const r = (i * vStep + vSalt) & 255;
-    return ((b ^ k) + r) & 255;
+// ===== Real Luau -> custom bytecode VM (parser + compiler + emitter) =====
+// Uses tokenize(), decodeBytes() from the obfuscator script.
+
+const VM_OPS = [
+  "LOADK","NIL","TRUE","FALSE","GETLOCAL","SETLOCAL","DECL","GETUP","SETUP",
+  "GETGLOBAL","SETGLOBAL","NEWTABLE","SETTABLE","GETTABLE","SETFIELD","GETFIELD",
+  "SELF","POP","DUP","CALL","CALLV","RETURN","RETURNTOP","JMP","JMPF","ANDJ","ORJ",
+  "NOT","NEG","LEN","BNOT","ADD","SUB","MUL","DIV","IDIV","MOD","POW","CONCAT",
+  "EQ","NE","LT","LE","GT","GE","BAND","BOR","BXOR","SHL","SHR","CLOSURE",
+  "VARARG","VARARGTOP","SETLIST","MARK","TOSTRING","TFORPREP"
+];
+const VM_BINOPS = {
+  "+":"ADD","-":"SUB","*":"MUL","/":"DIV","//":"IDIV","%":"MOD","^":"POW",
+  "..":"CONCAT","==":"EQ","~=":"NE","<":"LT","<=":"LE",">":"GT",">=":"GE",
+  "&":"BAND","|":"BOR","~":"BXOR","<<":"SHL",">>":"SHR"
+};
+const VM_PREC = {
+  "or":1,"and":2,"<":3,">":3,"<=":3,">=":3,"~=":3,"==":3,
+  "|":4,"~":5,"&":6,"<<":7,">>":7,"..":8,"+":9,"-":9,"*":10,"/":10,"//":10,"%":10,
+  "^":12
+};
+const VM_RIGHT = { "..":true, "^":true };
+
+// Grammar-ish Luau type scanner: returns index right after the type expression.
+function luauSkipBalanced(tokens, i, open, close) {
+  let depth = 0;
+  for (let j = i; j < tokens.length; j++) {
+    const v = tokens[j].val;
+    if (v === open) depth++;
+    else if (v === close) { depth--; if (depth === 0) return j + 1; }
+  }
+  return tokens.length;
+}
+function luauSkipAngles(tokens, i) {
+  let depth = 0;
+  for (let j = i; j < tokens.length; j++) {
+    const v = tokens[j].val;
+    if (v === "<") depth++;
+    else if (v === ">") { depth--; if (depth === 0) return j + 1; }
+    else if (v === ">>") { depth -= 2; if (depth <= 0) return j + 1; }
+  }
+  return tokens.length;
+}
+function luauSkipTypeSimple(tokens, i) {
+  let j = i;
+  while (tokens[j] && tokens[j].val === "<") j = luauSkipAngles(tokens, j);
+  let t = tokens[j];
+  if (!t) return j;
+  if (t.val === "...") { j++; t = tokens[j]; if (!t) return j; }
+  const v = t.val;
+  if (v === "(") {
+    j = luauSkipBalanced(tokens, j, "(", ")");
+    if (tokens[j] && tokens[j].val === "->") j = luauSkipTypeExpr(tokens, j + 1);
+  } else if (v === "{") {
+    j = luauSkipBalanced(tokens, j, "{", "}");
+  } else if (v === "typeof" && tokens[j + 1] && tokens[j + 1].val === "(") {
+    j = luauSkipBalanced(tokens, j + 1, "(", ")");
+  } else if (t.type === "str" || t.type === "longstr" || t.type === "interp") {
+    j++;
+  } else if (t.type === "id" || t.type === "kw") {
+    if (v === "function") {
+      j++;
+      if (tokens[j] && tokens[j].val === "<") j = luauSkipAngles(tokens, j);
+      if (tokens[j] && tokens[j].val === "(") j = luauSkipBalanced(tokens, j, "(", ")");
+      if (tokens[j] && tokens[j].val === "->") j = luauSkipTypeExpr(tokens, j + 1);
+    } else {
+      j++;
+      while (tokens[j] && tokens[j].val === "." && tokens[j + 1] && tokens[j + 1].type === "id") j += 2;
+      if (tokens[j] && tokens[j].val === "<") j = luauSkipAngles(tokens, j);
+    }
+  } else {
+    return j;
+  }
+  while (tokens[j] && tokens[j].val === "?") j++;
+  return j;
+}
+function luauSkipTypeExpr(tokens, i) {
+  let j = luauSkipTypeSimple(tokens, i);
+  if (j === i) return j;
+  while (tokens[j] && (tokens[j].val === "|" || tokens[j].val === "&")) {
+    const k = luauSkipTypeSimple(tokens, j + 1);
+    if (k === j + 1) break;
+    j = k;
+  }
+  return j;
+}
+
+function luauParse(src) {
+  const tokens = tokenize(src);
+  let p = 0;
+  const tk = (k = 0) => tokens[p + k];
+  const at = (v) => { const t = tk(); return !!t && t.val === v; };
+  const isKw = (v) => { const t = tk(); return !!t && t.type === "kw" && t.val === v; };
+  const next = () => tokens[p++];
+  const blk = [];
+  const err = (msg) => { const t = tk(); const ctx = tokens.slice(Math.max(0, p - 8), p).map((x) => x.text).join(" "); const bs = blk.slice(-6).map(b => `[${b.term}@${b.at}:${b.tok}]`).join(" "); throw new Error(`LUAU_PARSE ${msg} near ${t ? JSON.stringify(t.text) : "EOF"} @${p} prev: ${ctx} blocks: ${bs}`); };
+  const expect = (v) => { if (!at(v)) err(`expected '${v}'`); return next(); };
+  const expectId = () => { const t = tk(); if (!t || t.type !== "id") err("expected identifier"); p++; return t.val; };
+
+  const TYPE_BREAK_KW = new Set(["return","local","if","for","while","repeat","until","break","function","do","then","end","else","elseif","goto","continue"]);
+  const TYPE_CONT = new Set(["|","&","->","?",",",":","<","(","[","{","="]);
+
+  function scanTypeEnd(start) {
+    let depth = 0;
+    for (let i = start; i < tokens.length; i++) {
+      const t = tokens[i], v = t.val;
+      if (depth === 0) {
+        if ([",", ")", "]", "}", "=", ";"].includes(v)) return i;
+        if (t.type === "kw" && TYPE_BREAK_KW.has(v)) return i;
+        if (v === "::") return i;
+        if (i > start && t.nlBefore && !TYPE_CONT.has(tokens[i - 1].val)) return i;
+      }
+      if (["(", "[", "{", "<"].includes(v)) depth++;
+      else if ([")", "]", "}", ">"].includes(v)) depth = Math.max(0, depth - 1);
+    }
+    return tokens.length;
+  }
+  function skipType() {
+    const e = luauSkipTypeExpr(tokens, p);
+    if (e > p) { p = e; return; }
+    p = scanTypeEnd(p);
+  }
+
+  function scanStatementEnd(start) {
+    let depth = 0;
+    const CONT = new Set([",", "=", "+", "-", "*", "/", "//", "%", "^", "..", "==", "~=", "<", ">", "<=", ">=", "and", "or", "not", "#", "(", "[", "{", "->", "|", "&", ":", "::", "?", "."]);
+    for (let i = start; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (depth === 0 && i > start) {
+        if (t.val === ";") return i;
+        if (t.nlBefore && !CONT.has(tokens[i - 1].val) && !CONT.has(t.val)) return i;
+      }
+      if (["(", "[", "{"].includes(t.val)) depth++;
+      else if ([")", "]", "}"].includes(t.val)) depth = Math.max(0, depth - 1);
+    }
+    return tokens.length;
+  }
+
+  function parseNumberLiteral(text) {
+    const s = text.replace(/_/g, "");
+    if (/^0[xX]/.test(s)) {
+      const m = /^0[xX]([0-9a-fA-F]+)(?:\.([0-9a-fA-F]*))?(?:[pP]([+-]?\d+))?$/.exec(s);
+      if (!m) return Number(s);
+      let v = parseInt(m[1], 16);
+      if (m[2]) for (let i = 0; i < m[2].length; i++) v += parseInt(m[2][i], 16) * Math.pow(16, -(i + 1));
+      if (m[3]) v *= Math.pow(2, parseInt(m[3], 10));
+      return v;
+    }
+    if (/^0[bB]/.test(s)) return parseInt(s.slice(2), 2);
+    return Number(s);
+  }
+
+  function parseBlock(terminators) {
+    const out = [];
+    blk.push({ term: terminators.join("/"), at: p, tok: tokens[p - 1] ? tokens[p - 1].text : "" });
+    while (p < tokens.length) {
+      const t = tk();
+      if (t.type === "kw" && terminators.includes(t.val)) break;
+      const st = parseStmt();
+      if (st) out.push(st);
+      if (st && (st.t === "return")) {
+        while (at(";")) p++;
+        break;
+      }
+    }
+    blk.pop();
+    return out;
+  }
+
+  function parseStmt() {
+    const t = tk();
+    if (!t) return null;
+    if (t.val === ";") { p++; return { t: "noop" }; }
+    if (t.type === "kw") {
+      switch (t.val) {
+        case "local": {
+          p++;
+          if (isKw("function")) {
+            p++;
+            const name = expectId();
+            const fn = parseFuncBody();
+            return { t: "localfunc", name, fn };
+          }
+          const names = [];
+          while (true) {
+            const name = expectId();
+            if (at("<")) { p++; while (p < tokens.length && !at(">")) p++; expect(">"); }
+            if (at(":")) { p++; skipType(); }
+            names.push(name);
+            if (at(",")) { p++; continue; }
+            break;
+          }
+          const exprs = at("=") ? (p++, parseExprList()) : [];
+          return { t: "local", names, exprs };
+        }
+        case "function": {
+          p++;
+          let target = { t: "name", n: expectId() };
+          while (at(".")) { p++; target = { t: "field", obj: target, name: expectId() }; }
+          let imethod = false;
+          if (at(":")) { p++; target = { t: "field", obj: target, name: expectId() }; imethod = true; }
+          const fn = parseFuncBody(imethod);
+          return { t: "funcstmt", target, fn };
+        }
+        case "if": {
+          p++;
+          const branches = [];
+          let cond = parseExpr();
+          expect("then");
+          let body = parseBlock(["elseif", "else", "end"]);
+          branches.push({ cond, body });
+          while (isKw("elseif")) {
+            p++;
+            cond = parseExpr();
+            expect("then");
+            body = parseBlock(["elseif", "else", "end"]);
+            branches.push({ cond, body });
+          }
+          let orelse = null;
+          if (isKw("else")) { p++; orelse = parseBlock(["end"]); }
+          expect("end");
+          return { t: "if", branches, orelse };
+        }
+        case "while": {
+          p++;
+          const cond = parseExpr();
+          expect("do");
+          const body = parseBlock(["end"]);
+          expect("end");
+          return { t: "while", cond, body };
+        }
+        case "repeat": {
+          p++;
+          const body = parseBlock(["until"]);
+          expect("until");
+          const cond = parseExpr();
+          return { t: "repeat", body, cond };
+        }
+        case "do": {
+          p++;
+          const body = parseBlock(["end"]);
+          expect("end");
+          return { t: "do", body };
+        }
+        case "for": {
+          p++;
+          const first = expectId();
+          if (at(":")) { p++; skipType(); }
+          if (at("=")) {
+            p++;
+            const start = parseExpr();
+            expect(",");
+            const limit = parseExpr();
+            let step = null;
+            if (at(",")) { p++; step = parseExpr(); }
+            expect("do");
+            const body = parseBlock(["end"]);
+            expect("end");
+            return { t: "fornum", name: first, start, limit, step, body };
+          }
+          const names = [first];
+          while (at(",")) { p++; names.push(expectId()); }
+          expect("in");
+          const exprs = parseExprList();
+          expect("do");
+          const body = parseBlock(["end"]);
+          expect("end");
+          return { t: "forin", names, exprs, body };
+        }
+        case "return": {
+          p++;
+          if (p >= tokens.length || at(";") || (tk().type === "kw" && ["end","else","elseif","until"].includes(tk().val))) {
+            return { t: "return", exprs: [] };
+          }
+          const exprs = parseExprList();
+          return { t: "return", exprs };
+        }
+        case "break": p++; return { t: "break" };
+        case "continue": p++; return { t: "continue" };
+        case "goto": {
+          p++; expectId();
+          return { t: "noop" };
+        }
+      }
+    }
+    if (t.val === "::") {
+      p++;
+      expectId();
+      expect("::");
+      return { t: "noop" };
+    }
+    if (t.type === "id" && t.val === "type" && !(tokens[p + 1] && (tokens[p + 1].val === "(" || tokens[p + 1].val === "."))) {
+      const n1 = tokens[p + 1];
+      if (n1 && n1.type === "id") {
+        let j = p + 2;
+        if (tokens[j] && tokens[j].val === "<") j = luauSkipAngles(tokens, j);
+        if (tokens[j] && tokens[j].val === "=") {
+          const e = luauSkipTypeExpr(tokens, j + 1);
+          p = e > j + 1 ? e : scanStatementEnd(p);
+          return { t: "noop" };
+        }
+      }
+    }
+    if (t.type === "id" && t.val === "export" && tokens[p + 1] && tokens[p + 1].val === "type") {
+      p++;
+      return parseStmt();
+    }
+
+    // expression statement / assignment
+    let first = parsePrefixExp();
+    const nxt = tk();
+    if (at("=") || at(",") || (nxt && ["+=","-=","*=","/=","%=","^=","..="].includes(nxt.val))) {
+      const targets = [first];
+      while (at(",")) { p++; targets.push(parsePrefixExp()); }
+      let op = null;
+      const ct = tk();
+      if (ct && ["+=","-=","*=","/=","%=","^=","..="].includes(ct.val)) {
+        op = next().val.slice(0, -1);
+      } else {
+        expect("=");
+      }
+      const exprs = parseExprList();
+      return { t: "assign", targets, exprs, op };
+    }
+    return { t: "callstmt", e: first };
+  }
+
+  function parseFuncBody(imethod) {
+    if (at("<")) {
+      let d = 0;
+      p++;
+      d = 1;
+      while (p < tokens.length && d > 0) {
+        if (at("<")) d++;
+        else if (at(">")) d--;
+        else if (at(">>")) d -= 2;
+        p++;
+      }
+    }
+    expect("(");
+    const params = [];
+    if (imethod) params.push("self");
+    let isVararg = false;
+    while (!at(")")) {
+      if (at("...")) {
+        p++;
+        isVararg = true;
+        if (at(":")) { p++; skipType(); }
+      } else {
+        params.push(expectId());
+        if (at(":")) { p++; skipType(); }
+      }
+      if (at(",")) { p++; continue; }
+      break;
+    }
+    expect(")");
+    if (at(":")) { p++; skipType(); }
+    const body = parseBlock(["end"]);
+    expect("end");
+    return { t: "func", params, isVararg, body };
+  }
+
+  function parseExprList() {
+    const out = [parseExpr()];
+    while (at(",")) { p++; out.push(parseExpr()); }
+    return out;
+  }
+
+  function parseExpr(minPrec = 0) {
+    let left = parseUnary();
+    for (;;) {
+      const t = tk();
+      if (!t) break;
+      let op = t.val;
+      if (op === "and" || op === "or") { /* keywords */ }
+      else if (!(op in VM_PREC)) break;
+      const prec = VM_PREC[op];
+      if (prec < minPrec) break;
+      p++;
+      const right = parseExpr(VM_RIGHT[op] ? prec : prec + 1);
+      left = { t: "bin", op, l: left, r: right };
+    }
+    return left;
+  }
+
+  function parseUnary() {
+    const t = tk();
+    if (t && (t.val === "not" || t.val === "-" || t.val === "#" || t.val === "~")) {
+      p++;
+      const e = parseExpr(11);
+      return { t: "un", op: t.val, e };
+    }
+    return parseSuffixed();
+  }
+
+  function parsePrimary() {
+    const t = tk();
+    if (!t) err("unexpected EOF");
+    if (t.val === "nil") { p++; return { t: "nil" }; }
+    if (t.val === "true") { p++; return { t: "true" }; }
+    if (t.val === "false") { p++; return { t: "false" }; }
+    if (t.type === "num") { p++; return { t: "num", v: parseNumberLiteral(t.val) }; }
+    if (t.type === "str") { p++; return { t: "str", b: decodeBytes(t.raw, false) }; }
+    if (t.type === "longstr") { p++; return { t: "str", b: decodeBytes(t.raw, true) }; }
+    if (t.type === "interp") {
+      p++;
+      const parts = [];
+      for (const part of t.parts) {
+        if (part.type === "text") parts.push({ type: "text", b: decodeBytes(part.raw, false) });
+        else {
+          const ch = luauParse("return " + part.src);
+          parts.push({ type: "expr", e: ch.body[0].exprs[0] });
+        }
+      }
+      return { t: "interp", parts };
+    }
+    if (t.val === "...") { p++; return { t: "vararg" }; }
+    if (t.type === "kw" && t.val === "function") { p++; return parseFuncBody(false); }
+    if (t.val === "{") { p++; return parseTable(); }
+    if (t.type === "kw" && t.val === "if") {
+      p++;
+      const cond = parseExpr();
+      expect("then");
+      const thenE = parseExpr();
+      const branches = [{ cond, e: thenE }];
+      while (isKw("elseif")) {
+        p++;
+        const c2 = parseExpr();
+        expect("then");
+        const e2 = parseExpr();
+        branches.push({ cond: c2, e: e2 });
+      }
+      let elseE;
+      if (isKw("else")) { p++; elseE = parseExpr(); }
+      else err("if-expression requires else");
+      let node = { t: "ifexpr", branches, elseE };
+      return node;
+    }
+    if (t.val === "(") {
+      p++;
+      const e = parseExpr();
+      expect(")");
+      return { t: "paren", e };
+    }
+    if (t.type === "id") {
+      p++;
+      return { t: "name", n: t.val };
+    }
+    err("unexpected token");
+  }
+
+  function parseSuffixed() {
+    let node = parsePrimary();
+    return parseSuffixes(node);
+  }
+
+  function parseSuffixes(node) {
+    for (;;) {
+      const t = tk();
+      if (!t) break;
+      if (t.val === "[") {
+        p++;
+        const k = parseExpr();
+        expect("]");
+        node = { t: "index", obj: node, key: k };
+        continue;
+      }
+      if (t.val === ".") {
+        p++;
+        node = { t: "field", obj: node, name: expectId() };
+        continue;
+      }
+      if (t.val === ":") {
+        p++;
+        const name = expectId();
+        const args = parseArgs();
+        node = { t: "method", obj: node, name, args };
+        continue;
+      }
+      if (t.val === "(" || t.val === "{" || t.type === "str" || t.type === "longstr" || t.type === "interp") {
+        const args = parseArgs();
+        node = { t: "call", fn: node, args };
+        continue;
+      }
+      if (t.val === "::") {
+        p++;
+        skipType();
+        node = { t: "cast", e: node };
+        continue;
+      }
+      break;
+    }
+    return node;
+  }
+
+  function parseArgs() {
+    if (at("(")) {
+      p++;
+      const args = [];
+      if (!at(")")) args.push(...parseExprList());
+      expect(")");
+      return args;
+    }
+    return [parsePrimary()];
+  }
+
+  function parsePrefixExp() {
+    const t = tk();
+    if (!t) err("expected expression");
+    if (t.type === "id") { p++; return parseSuffixes({ t: "name", n: t.val }); }
+    if (t.val === "(") {
+      p++;
+      const e = parseExpr();
+      expect(")");
+      return parseSuffixes({ t: "paren", e });
+    }
+    err("expected prefix expression");
+  }
+
+  function parseTable() {
+    const fields = [];
+    while (!at("}")) {
+      if (at("[")) {
+        p++;
+        const k = parseExpr();
+        expect("]");
+        expect("=");
+        const v = parseExpr();
+        fields.push({ k, v });
+      } else {
+        const t1 = tk(), t2 = tk(1);
+        if (t1 && t1.type === "id" && t2 && t2.val === "=") {
+          p += 2;
+          const v = parseExpr();
+          fields.push({ k: { t: "str", b: Array.from(new TextEncoder().encode(t1.val)) }, v });
+        } else {
+          const v = parseExpr();
+          fields.push({ k: null, v });
+        }
+      }
+      if (at(",") || at(";")) { p++; continue; }
+      break;
+    }
+    expect("}");
+    return { t: "table", fields };
+  }
+
+  const body = parseBlock([]);
+  if (p < tokens.length) err("unexpected trailing tokens");
+  return { t: "chunk", body };
+}
+
+// ---------------- Compiler ----------------
+
+function vmNewCtx(parent) {
+  return {
+    parent, upvals: [], upmap: new Map(),
+    code: [], nextSlot: 0, maxSlot: 0,
+    scopes: [{ names: new Map(), baseSlot: 0 }],
+    loops: [],
+    isVararg: false,
+  };
+}
+
+function vmEmit(ctx, op, a = 0, b = 0) {
+  ctx.code.push({ op, a, b });
+  return ctx.code.length - 1;
+}
+const VM_JUMPS = new Set(["JMP","JMPF","ANDJ","ORJ"]);
+
+function vmCompile(chunk, addString) {
+  const protos = [];
+  const constMap = new Map();
+  const constList = []; // {kind:"num"/"bool"/"str", idx, value/id}
+  const constIndexToValue = new Map();
+
+  function addConst(kind, value) {
+    let key;
+    if (kind === "num") key = "n:" + value;
+    else if (kind === "bool") key = "b:" + value;
+    else key = "s:" + value.join(",");
+    if (constMap.has(key)) return constMap.get(key);
+    const idx = constList.length + 1;
+    constMap.set(key, idx);
+    if (kind === "str") constList.push({ kind, id: addString(value) });
+    else constList.push({ kind, value });
+    return idx;
+  }
+
+  function enterScope(ctx) {
+    ctx.scopes.push({ names: new Map(), baseSlot: ctx.nextSlot });
+  }
+  function leaveScope(ctx) {
+    const sc = ctx.scopes.pop();
+    ctx.nextSlot = sc.baseSlot;
+  }
+  function declare(ctx, name) {
+    const slot = ctx.nextSlot++;
+    if (slot + 1 > ctx.maxSlot) ctx.maxSlot = slot + 1;
+    ctx.scopes[ctx.scopes.length - 1].names.set(name, slot);
+    return slot;
+  }
+  function allocHidden(ctx) {
+    const slot = ctx.nextSlot++;
+    if (slot + 1 > ctx.maxSlot) ctx.maxSlot = slot + 1;
+    return slot;
+  }
+  function resolve(ctx, name) {
+    for (let i = ctx.scopes.length - 1; i >= 0; i--) {
+      if (ctx.scopes[i].names.has(name)) return { k: "loc", slot: ctx.scopes[i].names.get(name) };
+    }
+    if (!ctx.parent) return { k: "glob" };
+    const r = resolve(ctx.parent, name);
+    if (r.k === "glob") return r;
+    if (r.k === "loc") {
+      const key = "L" + r.slot;
+      if (!ctx.upmap.has(key)) { ctx.upmap.set(key, ctx.upvals.length); ctx.upvals.push({ from: "loc", slot: r.slot }); }
+      return { k: "up", idx: ctx.upmap.get(key) };
+    }
+    const key = "U" + r.idx;
+    if (!ctx.upmap.has(key)) { ctx.upmap.set(key, ctx.upvals.length); ctx.upvals.push({ from: "up", idx: r.idx }); }
+    return { k: "up", idx: ctx.upmap.get(key) };
+  }
+
+  function emitReadVar(ctx, name) {
+    const r = resolve(ctx, name);
+    if (r.k === "loc") vmEmit(ctx, "GETLOCAL", r.slot);
+    else if (r.k === "up") vmEmit(ctx, "GETUP", r.idx);
+    else vmEmit(ctx, "GETGLOBAL", addConst("str", Array.from(new TextEncoder().encode(name))));
+  }
+  function emitWriteVarAfterValue(ctx, name) {
+    const r = resolve(ctx, name);
+    if (r.k === "loc") vmEmit(ctx, "SETLOCAL", r.slot);
+    else if (r.k === "up") vmEmit(ctx, "SETUP", r.idx);
+    else vmEmit(ctx, "SETGLOBAL", addConst("str", Array.from(new TextEncoder().encode(name))));
+  }
+
+  function isMultiCapable(e) {
+    return e && (e.t === "call" || e.t === "method" || e.t === "vararg");
+  }
+  function callB(nres) { return nres < 0 ? 0 : nres + 1; }
+
+  function compileExpr(ctx, e, nres = 1) {
+    switch (e.t) {
+      case "nil": vmEmit(ctx, "NIL"); break;
+      case "true": vmEmit(ctx, "TRUE"); break;
+      case "false": vmEmit(ctx, "FALSE"); break;
+      case "num": vmEmit(ctx, "LOADK", addConst("num", e.v)); break;
+      case "str": vmEmit(ctx, "LOADK", addConst("str", e.b)); break;
+      case "vararg":
+        if (nres < 0) vmEmit(ctx, "VARARGTOP");
+        else vmEmit(ctx, "VARARG", nres === 1 ? 1 : nres);
+        return;
+      case "name": emitReadVar(ctx, e.n); break;
+      case "paren": compileExpr(ctx, e.e, 1); break;
+      case "cast": compileExpr(ctx, e.e, nres); return;
+      case "un": {
+        compileExpr(ctx, e.e, 1);
+        const map = { "not": "NOT", "-": "NEG", "#": "LEN", "~": "BNOT" };
+        vmEmit(ctx, map[e.op]);
+        break;
+      }
+      case "bin": {
+        if (e.op === "and") {
+          compileExpr(ctx, e.l, 1);
+          const j = vmEmit(ctx, "ANDJ", 0);
+          compileExpr(ctx, e.r, 1);
+          ctx.code[j].a = ctx.code.length;
+          break;
+        }
+        if (e.op === "or") {
+          compileExpr(ctx, e.l, 1);
+          const j = vmEmit(ctx, "ORJ", 0);
+          compileExpr(ctx, e.r, 1);
+          ctx.code[j].a = ctx.code.length;
+          break;
+        }
+        compileExpr(ctx, e.l, 1);
+        compileExpr(ctx, e.r, 1);
+        if (e.op === "..") {
+          // if RHS was a binary concat already... CONCAT needs n values: handle chain
+          // compile l and r as single -> emit CONCAT 2; compiler may fold chains via bin tree
+          vmEmit(ctx, "CONCAT", 2);
+        } else {
+          vmEmit(ctx, VM_BINOPS[e.op]);
+        }
+        break;
+      }
+      case "interp": {
+        const n = e.parts.length;
+        for (const part of e.parts) {
+          if (part.type === "text") {
+            vmEmit(ctx, "LOADK", addConst("str", part.b));
+          } else {
+            compileExpr(ctx, part.e, 1);
+            vmEmit(ctx, "TOSTRING");
+          }
+        }
+        vmEmit(ctx, "CONCAT", n);
+        break;
+      }
+      case "field": {
+        compileExpr(ctx, e.obj, 1);
+        vmEmit(ctx, "GETFIELD", addConst("str", Array.from(new TextEncoder().encode(e.name))));
+        break;
+      }
+      case "index": {
+        compileExpr(ctx, e.obj, 1);
+        compileExpr(ctx, e.key, 1);
+        vmEmit(ctx, "GETTABLE");
+        break;
+      }
+      case "table": {
+        const base = ctx.nextSlot;
+        const tSlot = allocHidden(ctx);
+        vmEmit(ctx, "NEWTABLE");
+        vmEmit(ctx, "DECL", tSlot);
+        let arrIndex = 1;
+        for (let i = 0; i < e.fields.length; i++) {
+          const f = e.fields[i];
+          if (f.k) {
+            vmEmit(ctx, "GETLOCAL", tSlot);
+            compileExpr(ctx, f.k, 1);
+            compileExpr(ctx, f.v, 1);
+            vmEmit(ctx, "SETTABLE");
+          } else {
+            const last = i === e.fields.length - 1;
+            if (last && isMultiCapable(f.v)) {
+              vmEmit(ctx, "MARK");
+              compileExpr(ctx, f.v, -1);
+              vmEmit(ctx, "SETLIST", tSlot, arrIndex);
+            } else {
+              vmEmit(ctx, "GETLOCAL", tSlot);
+              vmEmit(ctx, "LOADK", addConst("num", arrIndex));
+              compileExpr(ctx, f.v, 1);
+              vmEmit(ctx, "SETTABLE");
+              arrIndex++;
+            }
+          }
+        }
+        vmEmit(ctx, "GETLOCAL", tSlot);
+        ctx.nextSlot = base;
+        break;
+      }
+      case "ifexpr": {
+        const endJumps = [];
+        for (let i = 0; i < e.branches.length; i++) {
+          const br = e.branches[i];
+          compileExpr(ctx, br.cond, 1);
+          const jf = vmEmit(ctx, "JMPF", 0);
+          compileExpr(ctx, br.e, 1);
+          const jend = vmEmit(ctx, "JMP", 0);
+          endJumps.push(jend);
+          ctx.code[jf].a = ctx.code.length;
+        }
+        compileExpr(ctx, e.elseE, 1);
+        for (const j of endJumps) ctx.code[j].a = ctx.code.length;
+        break;
+      }
+      case "func": {
+        const pidx = compileFunction(ctx, e);
+        vmEmit(ctx, "CLOSURE", pidx);
+        break;
+      }
+      case "call": {
+        const args = e.args;
+        const lastMulti = args.length > 0 && isMultiCapable(args[args.length - 1]);
+        compileExpr(ctx, e.fn, 1);
+        if (lastMulti) {
+          const fixed = args.length - 1;
+          for (let i = 0; i < fixed; i++) compileExpr(ctx, args[i], 1);
+          vmEmit(ctx, "MARK");
+          compileExpr(ctx, args[fixed], -1);
+          vmEmit(ctx, "CALLV", fixed, callB(nres));
+        } else {
+          for (const a of args) compileExpr(ctx, a, 1);
+          vmEmit(ctx, "CALL", args.length, callB(nres));
+        }
+        return;
+      }
+      case "method": {
+        compileExpr(ctx, e.obj, 1);
+        vmEmit(ctx, "SELF", addConst("str", Array.from(new TextEncoder().encode(e.name))));
+        const args = e.args;
+        const lastMulti = args.length > 0 && isMultiCapable(args[args.length - 1]);
+        if (lastMulti) {
+          const fixed = args.length - 1;
+          for (let i = 0; i < fixed; i++) compileExpr(ctx, args[i], 1);
+          vmEmit(ctx, "MARK");
+          compileExpr(ctx, args[fixed], -1);
+          vmEmit(ctx, "CALLV", 1 + fixed, callB(nres));
+        } else {
+          for (const a of args) compileExpr(ctx, a, 1);
+          vmEmit(ctx, "CALL", 1 + args.length, callB(nres));
+        }
+        return;
+      }
+      default:
+        throw new Error("VM compile: unsupported expr " + e.t);
+    }
+    // adjust result count if needed for non-multi expr
+    if (nres < 0) {
+      // single value used in multi context: one value is fine already
+    } else if (nres > 1) {
+      for (let i = 1; i < nres; i++) vmEmit(ctx, "NIL");
+    }
+  }
+
+  function compileExprListAdjusted(ctx, exprs, n) {
+    if (n === 0) {
+      for (const e of exprs) { compileExpr(ctx, e, 1); vmEmit(ctx, "POP"); }
+      return;
+    }
+    if (exprs.length === 0) {
+      for (let i = 0; i < n; i++) vmEmit(ctx, "NIL");
+      return;
+    }
+    if (exprs.length > n) {
+      for (let i = 0; i < n; i++) compileExpr(ctx, exprs[i], 1);
+      for (let i = n; i < exprs.length; i++) { compileExpr(ctx, exprs[i], 1); vmEmit(ctx, "POP"); }
+      return;
+    }
+    const fixed = exprs.length - 1;
+    for (let i = 0; i < fixed; i++) compileExpr(ctx, exprs[i], 1);
+    const last = exprs[fixed];
+    if (isMultiCapable(last)) {
+      compileExpr(ctx, last, n - fixed);
+    } else {
+      compileExpr(ctx, last, 1);
+      for (let i = exprs.length; i < n; i++) vmEmit(ctx, "NIL");
+    }
+  }
+
+  function compileFunction(parentCtx, node) {
+    const ctx = vmNewCtx(parentCtx);
+    ctx.isVararg = !!node.isVararg;
+    ctx.paramCount = node.params.length;
+    for (const prm of node.params) declare(ctx, prm);
+    for (const st of node.body) compileStmt(ctx, st);
+    vmEmit(ctx, "RETURN", 0);
+    const pidx = protos.length + 1; // 1-based
+    protos.push(null);
+    protos[pidx - 1] = {
+      ctx, upvals: ctx.upvals, maxSlot: ctx.maxSlot,
+      nparams: node.params.length, isVararg: !!node.isVararg,
+    };
+    return pidx;
+  }
+
+  function compileStmt(ctx, st) {
+    switch (st.t) {
+      case "noop": break;
+      case "local": {
+        compileExprListAdjusted(ctx, st.exprs, st.names.length);
+        for (let i = st.names.length - 1; i >= 0; i--) {
+          const slot = declare(ctx, st.names[i]);
+          vmEmit(ctx, "DECL", slot);
+        }
+        break;
+      }
+      case "localfunc": {
+        const slot = declare(ctx, st.name);
+        vmEmit(ctx, "NIL");
+        vmEmit(ctx, "DECL", slot);
+        const pidx = compileFunction(ctx, st.fn);
+        vmEmit(ctx, "CLOSURE", pidx);
+        vmEmit(ctx, "SETLOCAL", slot);
+        break;
+      }
+      case "funcstmt": {
+        compileAssign(ctx, [st.target], [st.fn], null);
+        break;
+      }
+      case "assign": {
+        compileAssign(ctx, st.targets, st.exprs, st.op);
+        break;
+      }
+      case "callstmt": {
+        if (st.e.t === "call" || st.e.t === "method") compileExpr(ctx, st.e, 0);
+        else { compileExpr(ctx, st.e, 1); vmEmit(ctx, "POP"); }
+        break;
+      }
+      case "do": {
+        enterScope(ctx);
+        for (const s of st.body) compileStmt(ctx, s);
+        leaveScope(ctx);
+        break;
+      }
+      case "if": {
+        const endJumps = [];
+        for (const br of st.branches) {
+          compileExpr(ctx, br.cond, 1);
+          const jf = vmEmit(ctx, "JMPF", 0);
+          enterScope(ctx);
+          for (const s of br.body) compileStmt(ctx, s);
+          leaveScope(ctx);
+          endJumps.push(vmEmit(ctx, "JMP", 0));
+          ctx.code[jf].a = ctx.code.length;
+        }
+        if (st.orelse) {
+          enterScope(ctx);
+          for (const s of st.orelse) compileStmt(ctx, s);
+          leaveScope(ctx);
+        }
+        for (const j of endJumps) ctx.code[j].a = ctx.code.length;
+        break;
+      }
+      case "while": {
+        const loop = { breakJ: [], contJ: [], contTarget: null };
+        ctx.loops.push(loop);
+        const start = ctx.code.length;
+        loop.contTarget = start;
+        enterScope(ctx);
+        compileExpr(ctx, st.cond, 1);
+        const jf = vmEmit(ctx, "JMPF", 0);
+        for (const s of st.body) compileStmt(ctx, s);
+        vmEmit(ctx, "JMP", start);
+        leaveScope(ctx);
+        ctx.code[jf].a = ctx.code.length;
+        for (const j of loop.breakJ) ctx.code[j].a = ctx.code.length;
+        for (const j of loop.contJ) ctx.code[j].a = loop.contTarget;
+        ctx.loops.pop();
+        break;
+      }
+      case "repeat": {
+        const loop = { breakJ: [], contJ: [], contTarget: null };
+        ctx.loops.push(loop);
+        const start = ctx.code.length;
+        enterScope(ctx);
+        for (const s of st.body) compileStmt(ctx, s);
+        loop.contTarget = ctx.code.length;
+        compileExpr(ctx, st.cond, 1);
+        const jf = vmEmit(ctx, "JMPF", 0);
+        ctx.code[jf].a = start;
+        leaveScope(ctx);
+        for (const j of loop.breakJ) ctx.code[j].a = ctx.code.length;
+        for (const j of loop.contJ) ctx.code[j].a = loop.contTarget;
+        ctx.loops.pop();
+        break;
+      }
+      case "fornum": {
+        const base = ctx.nextSlot;
+        const cSlot = allocHidden(ctx);
+        const limSlot = allocHidden(ctx);
+        const stpSlot = allocHidden(ctx);
+        const iSlot = allocHidden(ctx);
+        compileExpr(ctx, st.start, 1);
+        vmEmit(ctx, "DECL", cSlot);
+        compileExpr(ctx, st.limit, 1);
+        vmEmit(ctx, "DECL", limSlot);
+        if (st.step) compileExpr(ctx, st.step, 1); else vmEmit(ctx, "LOADK", addConst("num", 1));
+        vmEmit(ctx, "DECL", stpSlot);
+        vmEmit(ctx, "NIL");
+        vmEmit(ctx, "DECL", iSlot);
+
+        const loop = { breakJ: [], contJ: [], contTarget: null };
+        ctx.loops.push(loop);
+        const loopStart = ctx.code.length;
+
+        // condition: if step >= 0 then ctrl <= limit else ctrl >= limit
+        vmEmit(ctx, "GETLOCAL", stpSlot);
+        vmEmit(ctx, "LOADK", addConst("num", 0));
+        vmEmit(ctx, "GE");
+        const jfNeg = vmEmit(ctx, "JMPF", 0);
+        vmEmit(ctx, "GETLOCAL", cSlot);
+        vmEmit(ctx, "GETLOCAL", limSlot);
+        vmEmit(ctx, "LE");
+        const jCond = vmEmit(ctx, "JMP", 0);
+        ctx.code[jfNeg].a = ctx.code.length;
+        vmEmit(ctx, "GETLOCAL", cSlot);
+        vmEmit(ctx, "GETLOCAL", limSlot);
+        vmEmit(ctx, "GE");
+        ctx.code[jCond].a = ctx.code.length;
+        const jEnd = vmEmit(ctx, "JMPF", 0);
+
+        // fresh loop variable box each iteration (closures capture per-iteration value)
+        vmEmit(ctx, "GETLOCAL", cSlot);
+        vmEmit(ctx, "DECL", iSlot);
+
+        enterScope(ctx);
+        ctx.scopes[ctx.scopes.length - 1].names.set(st.name, iSlot);
+        for (const s of st.body) compileStmt(ctx, s);
+        leaveScope(ctx);
+
+        loop.contTarget = ctx.code.length;
+        vmEmit(ctx, "GETLOCAL", cSlot);
+        vmEmit(ctx, "GETLOCAL", stpSlot);
+        vmEmit(ctx, "ADD");
+        vmEmit(ctx, "SETLOCAL", cSlot);
+        vmEmit(ctx, "JMP", loopStart);
+
+        ctx.code[jEnd].a = ctx.code.length;
+        for (const j of loop.breakJ) ctx.code[j].a = ctx.code.length;
+        for (const j of loop.contJ) ctx.code[j].a = loop.contTarget;
+        ctx.loops.pop();
+        ctx.nextSlot = base;
+        break;
+      }
+      case "forin": {
+        const base = ctx.nextSlot;
+        const iterSlot = allocHidden(ctx), stateSlot = allocHidden(ctx), ctrlSlot = allocHidden(ctx);
+        const nvars = st.names.length;
+        compileExprListAdjusted(ctx, st.exprs, 3);
+        // stack has v1,v2,v3 → DECL ctrl, state, iter
+        vmEmit(ctx, "DECL", ctrlSlot);
+        vmEmit(ctx, "DECL", stateSlot);
+        vmEmit(ctx, "DECL", iterSlot);
+        vmEmit(ctx, "TFORPREP", iterSlot);
+        const tempSlots = [];
+        for (let i = 0; i < nvars; i++) tempSlots.push(allocHidden(ctx));
+
+        const loop = { breakJ: [], contJ: [], contTarget: null };
+        ctx.loops.push(loop);
+        const loopStart = ctx.code.length;
+        vmEmit(ctx, "GETLOCAL", iterSlot);
+        vmEmit(ctx, "GETLOCAL", stateSlot);
+        vmEmit(ctx, "GETLOCAL", ctrlSlot);
+        vmEmit(ctx, "CALL", 2, nvars + 1); // exactly nvars results
+        for (let i = nvars - 1; i >= 0; i--) {
+          vmEmit(ctx, "DECL", tempSlots[i]);
+        }
+        // if temp[0] == nil then break
+        vmEmit(ctx, "GETLOCAL", tempSlots[0]);
+        vmEmit(ctx, "NIL");
+        vmEmit(ctx, "EQ");
+        const jNotNil = vmEmit(ctx, "JMPF", 0); // not (temp0 == nil) -> continue
+        const jBreak = vmEmit(ctx, "JMP", 0);   // temp0 == nil -> break
+        ctx.code[jNotNil].a = ctx.code.length;
+        // set ctrl = temp[0]
+        vmEmit(ctx, "GETLOCAL", tempSlots[0]);
+        vmEmit(ctx, "SETLOCAL", ctrlSlot);
+
+        enterScope(ctx);
+        const nameSlots = [];
+        for (let i = 0; i < nvars; i++) {
+          vmEmit(ctx, "GETLOCAL", tempSlots[i]);
+          const slot = declare(ctx, st.names[i]);
+          vmEmit(ctx, "DECL", slot);
+          nameSlots.push(slot);
+        }
+        // continue in generic for loops to next iteration: jump to loopStart
+        loop.contTarget = loopStart;
+        for (const s of st.body) compileStmt(ctx, s);
+        leaveScope(ctx);
+        vmEmit(ctx, "JMP", loopStart);
+        ctx.code[jBreak].a = ctx.code.length;
+        for (const j of loop.breakJ) ctx.code[j].a = ctx.code.length;
+        for (const j of loop.contJ) ctx.code[j].a = loop.contTarget;
+        ctx.loops.pop();
+        ctx.nextSlot = base;
+        break;
+      }
+      case "break": {
+        const loop = ctx.loops[ctx.loops.length - 1];
+        if (!loop) throw new Error("break outside loop");
+        loop.breakJ.push(vmEmit(ctx, "JMP", 0));
+        break;
+      }
+      case "continue": {
+        const loop = ctx.loops[ctx.loops.length - 1];
+        if (!loop) throw new Error("continue outside loop");
+        loop.contJ.push(vmEmit(ctx, "JMP", 0));
+        break;
+      }
+      case "return": {
+        const exprs = st.exprs;
+        if (exprs.length === 0) { vmEmit(ctx, "RETURN", 0); break; }
+        if (isMultiCapable(exprs[exprs.length - 1])) {
+          for (let i = 0; i < exprs.length - 1; i++) compileExpr(ctx, exprs[i], 1);
+          compileExpr(ctx, exprs[exprs.length - 1], -1);
+          vmEmit(ctx, "RETURNTOP");
+        } else {
+          for (const e of exprs) compileExpr(ctx, e, 1);
+          vmEmit(ctx, "RETURN", exprs.length);
+        }
+        break;
+      }
+      default:
+        throw new Error("VM compile: unsupported stmt " + st.t);
+    }
+  }
+
+  function compileAssign(ctx, targets, exprs, op) {
+    // validate targets
+    for (const t of targets) {
+      if (!(t.t === "name" || t.t === "field" || t.t === "index")) throw new Error("VM compile: invalid assignment target " + t.t);
+    }
+    if (op) {
+      const t = targets[0];
+      const binop = op;
+      if (t.t === "name") {
+        emitReadVar(ctx, t.n);
+        compileExpr(ctx, exprs[0], 1);
+        vmEmit(ctx, VM_BINOPS[binop]);
+        emitWriteVarAfterValue(ctx, t.n);
+      } else if (t.t === "field") {
+        const base = ctx.nextSlot;
+        const oSlot = allocHidden(ctx);
+        compileExpr(ctx, t.obj, 1);
+        vmEmit(ctx, "DECL", oSlot);
+        vmEmit(ctx, "GETLOCAL", oSlot);
+        vmEmit(ctx, "GETFIELD", addConst("str", Array.from(new TextEncoder().encode(t.name))));
+        compileExpr(ctx, exprs[0], 1);
+        vmEmit(ctx, VM_BINOPS[binop]);
+        const vSlot = allocHidden(ctx);
+        vmEmit(ctx, "DECL", vSlot);
+        vmEmit(ctx, "GETLOCAL", oSlot);
+        vmEmit(ctx, "GETLOCAL", vSlot);
+        vmEmit(ctx, "SETFIELD", addConst("str", Array.from(new TextEncoder().encode(t.name))));
+        ctx.nextSlot = base;
+      } else {
+        const base = ctx.nextSlot;
+        const oSlot = allocHidden(ctx), kSlot = allocHidden(ctx);
+        compileExpr(ctx, t.obj, 1);
+        vmEmit(ctx, "DECL", oSlot);
+        compileExpr(ctx, t.key, 1);
+        vmEmit(ctx, "DECL", kSlot);
+        vmEmit(ctx, "GETLOCAL", oSlot);
+        vmEmit(ctx, "GETLOCAL", kSlot);
+        vmEmit(ctx, "GETTABLE");
+        compileExpr(ctx, exprs[0], 1);
+        vmEmit(ctx, VM_BINOPS[binop]);
+        const vSlot = allocHidden(ctx);
+        vmEmit(ctx, "DECL", vSlot);
+        vmEmit(ctx, "GETLOCAL", oSlot);
+        vmEmit(ctx, "GETLOCAL", kSlot);
+        vmEmit(ctx, "GETLOCAL", vSlot);
+        vmEmit(ctx, "SETTABLE");
+        ctx.nextSlot = base;
+      }
+      return;
+    }
+    // evaluate target address expressions first (Lua order)
+    const base = ctx.nextSlot;
+    const addr = targets.map((t) => {
+      if (t.t === "name") return { kind: "name", name: t.n };
+      if (t.t === "field") {
+        const oSlot = allocHidden(ctx);
+        compileExpr(ctx, t.obj, 1);
+        vmEmit(ctx, "DECL", oSlot);
+        return { kind: "field", oSlot, name: t.name };
+      }
+      const oSlot = allocHidden(ctx), kSlot = allocHidden(ctx);
+      compileExpr(ctx, t.obj, 1);
+      vmEmit(ctx, "DECL", oSlot);
+      compileExpr(ctx, t.key, 1);
+      vmEmit(ctx, "DECL", kSlot);
+      return { kind: "index", oSlot, kSlot };
+    });
+    const n = targets.length;
+    compileExprListAdjusted(ctx, exprs, n);
+    // values v1..vn on stack; store into hidden slots reverse
+    const vSlots = [];
+    for (let i = 0; i < n; i++) vSlots.push(allocHidden(ctx));
+    for (let i = n - 1; i >= 0; i--) vmEmit(ctx, "DECL", vSlots[i]);
+    for (let i = 0; i < n; i++) {
+      const a = addr[i];
+      if (a.kind === "name") {
+        vmEmit(ctx, "GETLOCAL", vSlots[i]);
+        emitWriteVarAfterValue(ctx, a.name);
+      } else if (a.kind === "field") {
+        vmEmit(ctx, "GETLOCAL", a.oSlot);
+        vmEmit(ctx, "GETLOCAL", vSlots[i]);
+        vmEmit(ctx, "SETFIELD", addConst("str", Array.from(new TextEncoder().encode(a.name))));
+      } else {
+        vmEmit(ctx, "GETLOCAL", a.oSlot);
+        vmEmit(ctx, "GETLOCAL", a.kSlot);
+        vmEmit(ctx, "GETLOCAL", vSlots[i]);
+        vmEmit(ctx, "SETTABLE");
+      }
+    }
+    ctx.nextSlot = base;
+  }
+
+  // top-level chunk
+  const root = vmNewCtx(null);
+  root.isVararg = true;
+  for (const st of chunk.body) compileStmt(root, st);
+  vmEmit(root, "RETURN", 0);
+  const rootProto = { ctx: root, upvals: [], maxSlot: root.maxSlot, nparams: 0, isVararg: true };
+  const entryIdx = protos.length + 1;
+  protos.push(rootProto);
+
+  return { protos, entryIdx, constList, addConst };
+}
+
+// ===== Real bytecode VM emitter =====
+// Compiles the (already L1-transformed) Lua source to custom bytecode and emits
+// a self-contained Lua interpreter. No payload text and no loadstring boundary.
+
+function makeSubst(nextName, seed = {}) {
+  const map = new Map(Object.entries(seed));
+  return (code) => code.replace(/@@([A-Za-z0-9_]+)@@/g, (_, k) => {
+    if (!map.has(k)) map.set(k, nextName());
+    return map.get(k);
   });
+}
 
-  let checksum = 0;
-  for (let i = 0; i < encBytes.length; i++) {
-    checksum = (checksum + encBytes[i] * ((i % 13) + 1)) % 65521;
+function wrapInVM(src, nextName) {
+  const { api, decl: apiDecl } = makeApiAliases(nextName);
+  const alpha = makeShuffledAlphabet();
+  const keyBytes = Array.from({ length: randInt(16, 24) }, () => randInt(1, 254));
+  const salt = randInt(17, 113);
+  const step = randInt(3, 19);
+
+  const rawPool = [];
+  const strIdMap = new Map();
+  const decVar = nextName(), b64Fn = nextName(), alphaVar = nextName();
+  const poolVar = nextName(), mapVar = nextName(), keyVar = nextName(), cacheVar = nextName();
+
+  function addString(bytes) {
+    const key = bytes.join(",");
+    if (strIdMap.has(key)) return strIdMap.get(key);
+    const enc = bytes.map((b, idx) => ((b ^ keyBytes[idx % keyBytes.length]) + (idx * step + salt)) & 255);
+    const logicalId = rawPool.length + 1;
+    rawPool.push({ logicalId, lit: `"${encodeCustomB64(enc, alpha)}"` });
+    strIdMap.set(key, logicalId);
+    return logicalId;
   }
 
-  const b64Full = encodeCustomB64(encBytes, alpha);
-  const chunks = [];
-  let pos = 0;
-  while (pos < b64Full.length) {
-    const size = randInt(24, 48);
-    chunks.push({ id: chunks.length + 1, str: b64Full.slice(pos, pos + size) });
-    pos += size;
+  const ast = luauParse(src);
+  const compiled = vmCompile(ast, addString);
+  const { protos, entryIdx, constList } = compiled;
+
+  // ---- constants ----
+  const ktEntries = [], kstEntries = [];
+  const luaNum = (v) => {
+    if (Number.isInteger(v) && v >= 0 && v <= 65535) return fmtNum(v);
+    return String(v);
+  };
+  for (let i = 0; i < constList.length; i++) {
+    const c = constList[i];
+    if (c.kind === "num") ktEntries.push(`[${i + 1}]=${luaNum(c.value)}`);
+    else if (c.kind === "bool") ktEntries.push(`[${i + 1}]=${c.value ? "true" : "false"}`);
+    else kstEntries.push(`[${i + 1}]=${c.id}`);
   }
-  const shuffledChunks = shuffle(chunks);
-  const chunkOrder = new Array(chunks.length);
-  shuffledChunks.forEach((c, idx) => { chunkOrder[c.id - 1] = idx + 1; });
 
-  const stPool = shuffle(Array.from({ length: 120 }, (_, i) => i + 10));
-  const S_ASSEMBLE = stPool[0], S_JUNK1 = stPool[1], S_VERIFY = stPool[2], S_KEY = stPool[3];
-  const S_JUNK2 = stPool[4], S_DECODE = stPool[5], S_JUNK3 = stPool[6], S_EXEC = stPool[7], S_DONE = stPool[8];
+  // ---- opcode map ----
+  const opNums = shuffle(Array.from({ length: VM_OPS.length }, (_, i) => i + 1));
+  const opNum = {};
+  VM_OPS.forEach((name, i) => { opNum[name] = opNums[i]; });
 
-  const vAlpha = nextName(), vB64 = nextName(), vChunks = nextName(), vOrder = nextName();
-  const vState = nextName(), vStack = nextName(), vKey = nextName(), vOut = nextName();
-  const vLoad = nextName(), vI = nextName(), vB = nextName(), vSum = nextName();
-  const vD = nextName(), vT = nextName(), vBuf = nextName(), vFn = nextName(), vErr = nextName();
+  // ---- encode protos ----
+  const protoLits = [];
+  for (const proto of protos) {
+    const code = proto.ctx.code;
+    const keys = [randInt(0, 255), randInt(0, 65535), randInt(0, 65535)];
+    const bytes = [];
+    for (let i = 0; i < code.length; i++) {
+      const ins = code[i];
+      let a = ins.a, b = ins.b;
+      if (VM_JUMPS.has(ins.op)) {
+        const off = a - (i + 1);
+        a = ((off % 65536) + 65536) % 65536;
+      }
+      const eo = (opNum[ins.op] + keys[0]) % 256;
+      const ea = (((a % 65536) + 65536) % 65536 + keys[1]) % 65536;
+      const eb = (((b % 65536) + 65536) % 65536 + keys[2]) % 65536;
+      bytes.push(eo, ea & 255, Math.floor(ea / 256) & 255, eb & 255, Math.floor(eb / 256) & 255);
+    }
+    let sum = 0;
+    for (let i = 0; i < bytes.length; i++) sum = (sum + bytes[i] * ((i % 17) + 1)) % 65521;
+    const b64 = encodeCustomB64(bytes, alpha);
+    const ups = proto.upvals.map((u) => (u.from === "loc" ? `{1,${u.slot}}` : `{2,${u.idx}}`)).join(",");
+    protoLits.push(
+      `{n=${proto.maxSlot},p=${proto.nparams || 0},v=${proto.isVararg ? "true" : "false"},` +
+      `u={${ups}},k={${keys.join(",")}},b="${b64}",s=${sum}}`
+    );
+  }
 
-  const keyExpr = vmKey.map((k) => {
+  // ---- pool header ----
+  const shuffledPool = shuffle(rawPool);
+  const remap = new Array(rawPool.length);
+  shuffledPool.forEach((item, idx) => { remap[item.logicalId - 1] = idx + 1; });
+  const keyExpr = keyBytes.map((k) => {
     const m = randInt(1, 250);
     return `${api.bxor}(${fmtNum(k ^ m)},${fmtNum(m)})`;
   }).join(",");
 
-  const handlers = [
-    `if ${vState}==${fmtNum(S_ASSEMBLE)} then local ${vBuf}={};for ${vI}=1,#${vOrder} do ${vBuf}[${vI}]=${vChunks}[${vOrder}[${vI}]]end;${vStack}[1]=${vB64}(${api.tcat}(${vBuf}));${vStack}[2]={};${vState}=${fmtNum(S_JUNK1)}`,
-    `elseif ${vState}==${fmtNum(S_JUNK1)} then ${vStack}[9]=${api.bxor}(${fmtNum(randInt(10, 999))},${fmtNum(randInt(10, 999))});${vState}=${fmtNum(S_VERIFY)}`,
-    `elseif ${vState}==${fmtNum(S_VERIFY)} then local ${vSum}=0;local ${vD}=${vStack}[1];for ${vI}=1,#${vD} do ${vSum}=(${vSum}+${api.sbyte}(${vD},${vI})*(((${vI}-1)%13)+1))%0xFFF1 end;if ${vSum}~=${fmtNum(checksum)} then ${vState}=${fmtNum(S_DONE)} else ${vState}=${fmtNum(S_KEY)} end`,
-    `elseif ${vState}==${fmtNum(S_KEY)} then ${vKey}={${keyExpr}};${vState}=${fmtNum(S_JUNK2)}`,
-    `elseif ${vState}==${fmtNum(S_JUNK2)} then ${vStack}[10]=(${fmtNum(randInt(2, 9))}*${fmtNum(randInt(10, 99))})-${fmtNum(randInt(1, 50))};${vState}=${fmtNum(S_DECODE)}`,
-    `elseif ${vState}==${fmtNum(S_DECODE)} then local ${vD}=${vStack}[1];local ${vT}=${vStack}[2];for ${vI}=1,#${vD} do local ${vB}=(${api.sbyte}(${vD},${vI})-((${vI}-1)*${fmtNum(vStep)}+${fmtNum(vSalt)}))%256;${vT}[${vI}]=${api.schar}(${api.bxor}(${vB},${vKey}[((${vI}-1)%#${vKey})+1]))end;${vOut}=${api.tcat}(${vT});${vState}=${fmtNum(S_JUNK3)}`,
-    `elseif ${vState}==${fmtNum(S_JUNK3)} then ${vStack}[11]=${api.band}(${api.bor}(${fmtNum(randInt(1, 255))},${fmtNum(randInt(1, 255))}),0xFF);${vState}=${fmtNum(S_EXEC)}`,
-    `elseif ${vState}==${fmtNum(S_EXEC)} then local ${vLoad}=(loadstring or load);if not ${vLoad} then error("VM error") end;local ${vFn},${vErr}=${vLoad}(${vOut});if not ${vFn} then error(${vErr}) end;${vState}=${fmtNum(S_DONE)};return ${vFn}(...)`
-  ];
+  let poolHeader = `local @@alpha@@="${alpha}";` +
+    makeB64DecoderLua("@@b64@@", "@@alpha@@", api, nextName) +
+    `local @@keyv@@={${keyExpr}};` +
+    (rawPool.length
+      ? `local @@poolv@@={${shuffledPool.map((x) => x.lit).join(",")}};` +
+        `local @@mapv@@={${remap.map(fmtNum).join(",")}};` +
+        `local @@cachev@@={};` +
+        `local function @@dec@@(p1)` +
+        `local p2=@@mapv@@[p1];` +
+        `if @@cachev@@[p2]then return @@cachev@@[p2]end;` +
+        `local p3=@@b64@@(@@poolv@@[p2]);` +
+        `local p4={};` +
+        `for p5=1,#p3 do ` +
+        `local p6=(@@sbyte@@(p3,p5)-((p5-1)*${fmtNum(step)}+${fmtNum(salt)}))%256;` +
+        `p4[p5]=@@schar@@(@@bxor@@(p6,@@keyv@@[((p5-1)%#@@keyv@@)+1]))` +
+        `end;` +
+        `@@cachev@@[p2]=@@tcat@@(p4);` +
+        `return @@cachev@@[p2]` +
+        `end;`
+      : `local function @@dec@@(p1) return "" end;`);
 
-  const execHandler = handlers[handlers.length - 1];
-  const chain = [handlers[0], ...shuffle(handlers.slice(1, -1)), execHandler].join(" ") + " end;";
+  // ---- interpreter template ----
+  let tpl = `
+local @@G@@ = (getfenv and (getfenv(1) or getfenv(0))) or _G
+local @@NF@@ = @@G@@["next"] or next
+local @@tunp@@, @@tsel@@, @@ts@@ = table.unpack or unpack, select, tostring
+local function @@pk@@(...) return {n=@@tsel@@("#",...), ...} end
+${poolHeader}
+local @@kt@@={${ktEntries.join(",")}}
+local @@kst@@={${kstEntries.join(",")}}
+local @@protos@@={${protoLits.join(",")}}
+local @@MRK@@={}
+local function @@loadp@@(ci)
+	local p=@@protos@@[ci]
+	if p.c then return p end
+	local raw=@@b64@@(p.b)
+	local s=0
+	for i=1,#raw do s=(s+@@sbyte@@(raw,i)*(((i-1)%17)+1))%65521 end
+	if s~=p.s then error("!") end
+	local c={}
+	local kop,ka,kb=p.k[1],p.k[2],p.k[3]
+	local j=1
+	for i=1,#raw,5 do
+		local eo,ea0,ea1,eb0,eb1=@@sbyte@@(raw,i,i+4)
+		c[j]=(eo-kop)%256
+		c[j+1]=((ea0+ea1*256)-ka)%65536
+		c[j+2]=((eb0+eb1*256)-kb)%65536
+		c[j+3]=0
+		j=j+4
+	end
+	p.c=c
+	p.b=nil
+	return p
+end
+local function @@K@@(i)
+	local v=@@kt@@[i]
+	if v==nil then return @@dec@@(@@kst@@[i]) end
+	return v
+end
+local @@run@@
+@@run@@=function(ci,up,...)
+	local p=@@protos@@[ci]
+	if not p.c then @@loadp@@(ci) end
+	local code=p.c
+	local va={...}
+	local nva=@@tsel@@("#",...)
+	local slots={}
+	for i=1,(p.p or 0) do slots[i-1]={v=va[i]} end
+	local st={}
+	local sp=0
+	local pc=1
+	while true do
+		local base=(pc-1)*4
+		local op=code[base+1]
+		local a=code[base+2]
+		local b=code[base+3]
+		pc=pc+1
+		<HANDLERS>
+	end
+end
+return @@run@@(ENTRY, {}, ...)
+`;
 
-  return (
-    `return(function(...)` +
-      apiDecl +
-      `local ${vAlpha}="${alpha}";` +
-      makeB64DecoderLua(vB64, vAlpha, api, nextName) +
-      `local ${vChunks}={${shuffledChunks.map((c) => `"${c.str}"`).join(",")}};` +
-      `local ${vOrder}={${chunkOrder.map(fmtNum).join(",")}};` +
-      `local ${vStack}={};` +
-      `local ${vKey};` +
-      `local ${vOut};` +
-      `local ${vState}=${fmtNum(S_ASSEMBLE)};` +
-      `while ${vState}~=${fmtNum(S_DONE)} do ${chain} end ` +
-    `end)(...)`
-  );
+  const H = [];
+  const J = (target) => target; // targets already patched to absolute indices
+  H.push(["LOADK", "sp=sp+1;st[sp]=@@K@@(a)"]);
+  H.push(["NIL", "sp=sp+1;st[sp]=nil"]);
+  H.push(["TRUE", "sp=sp+1;st[sp]=true"]);
+  H.push(["FALSE", "sp=sp+1;st[sp]=false"]);
+  H.push(["GETLOCAL", "sp=sp+1;st[sp]=slots[a].v"]);
+  H.push(["SETLOCAL", "slots[a].v=st[sp];sp=sp-1"]);
+  H.push(["DECL", "local v=st[sp];sp=sp-1;slots[a]={v=v}"]);
+  H.push(["GETUP", "sp=sp+1;st[sp]=up[a].v"]);
+  H.push(["SETUP", "up[a].v=st[sp];sp=sp-1"]);
+  H.push(["GETGLOBAL", "sp=sp+1;st[sp]=@@G@@[@@K@@(a)]"]);
+  H.push(["SETGLOBAL", "@@G@@[@@K@@(a)]=st[sp];sp=sp-1"]);
+  H.push(["NEWTABLE", "sp=sp+1;st[sp]={}"]);
+  H.push(["SETTABLE", "local v=st[sp];local k=st[sp-1];local t=st[sp-2];sp=sp-3;t[k]=v"]);
+  H.push(["GETTABLE", "local k=st[sp];local t=st[sp-1];sp=sp-1;st[sp]=t[k]"]);
+  H.push(["SETFIELD", "local v=st[sp];local t=st[sp-1];sp=sp-2;t[@@K@@(a)]=v"]);
+  H.push(["GETFIELD", "local t=st[sp];st[sp]=t[@@K@@(a)]"]);
+  H.push(["SELF", "local o=st[sp];st[sp]=o[@@K@@(a)];sp=sp+1;st[sp]=o"]);
+  H.push(["POP", "sp=sp-1"]);
+  H.push(["DUP", "st[sp+1]=st[sp];sp=sp+1"]);
+  H.push(["CALL", "local fb=sp-a;local fn=st[fb];local r=@@pk@@(fn(@@tunp@@(st,fb+1,sp)));local n=(b==0)and r.n or(b-1);for j=1,n do st[fb+j-1]=r[j] end;sp=fb+n-1"]);
+  H.push(["CALLV", "local m=sp;while st[m]~=@@MRK@@ do m=m-1 end;local ex=sp-m;for j=m,sp-1 do st[j]=st[j+1] end;sp=sp-1;local fb=sp-(a+ex);local fn=st[fb];local r=@@pk@@(fn(@@tunp@@(st,fb+1,sp)));local n=(b==0)and r.n or(b-1);for j=1,n do st[fb+j-1]=r[j] end;sp=fb+n-1"]);
+  H.push(["RETURN", "return @@tunp@@(st,sp-a+1,sp)"]);
+  H.push(["RETURNTOP", "return @@tunp@@(st,1,sp)"]);
+  H.push(["JMP", "local off=a;if off>32767 then off=off-65536 end;pc=pc+off"]);
+  H.push(["JMPF", "local v=st[sp];sp=sp-1;if not v then local off=a;if off>32767 then off=off-65536 end;pc=pc+off end"]);
+  H.push(["ANDJ", "if not st[sp] then local off=a;if off>32767 then off=off-65536 end;pc=pc+off else sp=sp-1 end"]);
+  H.push(["ORJ", "if st[sp] then local off=a;if off>32767 then off=off-65536 end;pc=pc+off else sp=sp-1 end"]);
+  H.push(["NOT", "st[sp]=not st[sp]"]);
+  H.push(["NEG", "st[sp]=-st[sp]"]);
+  H.push(["LEN", "st[sp]=#st[sp]"]);
+  H.push(["BNOT", "st[sp]=bit32.bnot(st[sp])"]);
+  const binLua = { ADD: "+", SUB: "-", MUL: "*", DIV: "/", IDIV: "//", MOD: "%", POW: "^",
+    EQ: "==", NE: "~=", LT: "<", LE: "<=", GT: ">", GE: ">=" };
+  for (const [op, sym] of Object.entries(binLua)) {
+    H.push([op, `local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=x${sym}y`]);
+  }
+  H.push(["CONCAT", "local s=st[sp-a+1];for j=sp-a+2,sp do s=s..st[j] end;sp=sp-a+1;st[sp]=s"]);
+  H.push(["BAND", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@band@@(x,y)"]);
+  H.push(["BOR", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@bor@@(x,y)"]);
+  H.push(["BXOR", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@bxor@@(x,y)"]);
+  H.push(["SHL", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@lsh@@(x,y)"]);
+  H.push(["SHR", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@rsh@@(x,y)"]);
+  H.push(["CLOSURE", "local p2=@@protos@@[a];local ups={};for j=1,#p2.u do local d=p2.u[j];if d[1]==1 then ups[j-1]=slots[d[2]] else ups[j-1]=up[d[2]] end end;sp=sp+1;local ci2=a;st[sp]=function(...) return @@run@@(ci2,ups,...) end"]);
+  H.push(["VARARG", "for j=1,a do sp=sp+1;st[sp]=va[j] end"]);
+  H.push(["VARARGTOP", "for j=1,nva do sp=sp+1;st[sp]=va[j] end"]);
+  H.push(["SETLIST", "local m=sp;while st[m]~=@@MRK@@ do m=m-1 end;local t=slots[a].v;local ix=b;for j=m+1,sp do t[ix]=st[j];ix=ix+1 end;sp=m-1"]);
+  H.push(["MARK", "sp=sp+1;st[sp]=@@MRK@@"]);
+  H.push(["TOSTRING", "st[sp]=@@ts@@(st[sp])"]);
+  H.push(["TFORPREP", "if type(slots[a].v)==\"table\" then slots[a+1].v=slots[a].v;slots[a+2].v=nil;slots[a].v=@@NF@@ end"]);
+
+  const shuffledH = shuffle(H);
+  const chain = shuffledH.map(([op, body], i) => `${i ? "elseif" : "if"} op==${opNum[op]} then ${body} `).join("") + "else error(\"!\") end";
+  tpl = tpl.replace("<HANDLERS>", chain);
+  tpl = tpl.replace("ENTRY", String(entryIdx));
+
+  const subst = makeSubst(nextName, {
+    sbyte: api.sbyte, schar: api.schar, tcat: api.tcat,
+    bxor: api.bxor, bor: api.bor, band: api.band, lsh: api.lsh, rsh: api.rsh,
+    dec: decVar, b64: b64Fn, alpha: alphaVar,
+    poolv: poolVar, mapv: mapVar, keyv: keyVar, cachev: cacheVar,
+  });
+  const out = `return(function(...)\n${apiDecl}\n${subst(tpl)}\nend)(...)`;
+  return out;
 }
 
 // === ASCII ART HEADER (TETAP UTUH) ===
@@ -1008,7 +2369,7 @@ document.getElementById("run").onclick = () => {
   const out = document.getElementById("output");
   out.value = "--[==[\n" + title + "\n\n" + banner + "\n]==]\n" + result;
   document.getElementById("stat").textContent =
-    `Asli: ${src.length} karakter → Hasil: ${result.length} karakter` + (opts.vm ? " (VM v2 Aktif)" : " (Standalone Base64)");
+    `Asli: ${src.length} karakter → Hasil: ${result.length} karakter` + (opts.vm ? " (Bytecode VM Aktif)" : " (Standalone)");
 };
 
 document.getElementById("copy").onclick = async () => {
