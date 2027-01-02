@@ -265,7 +265,7 @@ function tokenize(src) {
     }
 
     const three = src.slice(i, i + 3);
-    if (three === "..." || three === "..=") {
+    if (three === "..." || three === "..=" || three === "//=") {
       push({ type: "sym", val: three, start: i, end: i + 3 });
       i += 3;
       continue;
@@ -365,7 +365,7 @@ function decodeBytes(raw, isLong) {
 const CONTINUE_TOKENS = new Set([
   ",", "=", "+", "-", "*", "/", "//", "%", "^", "..", "==", "~=", "<", ">",
   "<=", ">=", "and", "or", "not", "#", "(", "[", "{", "->", "|", "&", ":",
-  "::", "?", ".", "+=", "-=", "*=", "/=", "%=", "^=", "..="
+  "::", "?", ".", "+=", "-=", "*=", "/=", "//=", "%=", "^=", "..="
 ]);
 
 const KEYWORD_BREAK = new Set([
@@ -567,6 +567,113 @@ function analyze(tokens) {
   return { skip, typeNames, locals, labels, selfShadow };
 }
 
+function findGlobalUsedLocals(ast, localNames) {
+  const unsafe = new Set();
+  const scopes = [new Set()];
+  const isBound = (name) => {
+    for (let i = scopes.length - 1; i >= 0; i--) if (scopes[i].has(name)) return true;
+    return false;
+  };
+  const useName = (name) => {
+    if (localNames.has(name) && !isBound(name)) unsafe.add(name);
+  };
+  const push = (names) => { scopes.push(new Set(names || [])); };
+  const pop = () => { if (scopes.length > 1) scopes.pop(); };
+
+  function walkExpr(e) {
+    if (!e) return;
+    switch (e.t) {
+      case "name": useName(e.n); break;
+      case "paren": case "cast": case "un": walkExpr(e.e); break;
+      case "bin": walkExpr(e.l); walkExpr(e.r); break;
+      case "field": walkExpr(e.obj); break;
+      case "index": walkExpr(e.obj); walkExpr(e.key); break;
+      case "interp":
+        for (const p of e.parts) if (p.type === "expr") walkExpr(p.e);
+        break;
+      case "table":
+        for (const f of e.fields) { if (f.k) walkExpr(f.k); walkExpr(f.v); }
+        break;
+      case "ifexpr":
+        for (const br of e.branches) { walkExpr(br.cond); walkExpr(br.e); }
+        walkExpr(e.elseE);
+        break;
+      case "func": walkFunc(e); break;
+      case "call":
+        walkExpr(e.fn);
+        for (const a of e.args) walkExpr(a);
+        break;
+      case "method":
+        walkExpr(e.obj);
+        for (const a of e.args) walkExpr(a);
+        break;
+    }
+  }
+  function walkFunc(fn) {
+    push(fn.params || []);
+    for (const st of fn.body) walkStmt(st);
+    pop();
+  }
+  function walkBlock(body) {
+    push();
+    for (const st of body) walkStmt(st);
+    pop();
+  }
+  function walkStmt(st) {
+    if (!st) return;
+    switch (st.t) {
+      case "local":
+        for (const e of st.exprs) walkExpr(e);
+        for (const n of st.names) scopes[scopes.length - 1].add(n);
+        break;
+      case "localfunc":
+        scopes[scopes.length - 1].add(st.name);
+        walkFunc(st.fn);
+        break;
+      case "funcstmt":
+        walkExpr(st.target);
+        walkFunc(st.fn);
+        break;
+      case "assign":
+        for (const t of st.targets) walkExpr(t);
+        for (const e of st.exprs) walkExpr(e);
+        break;
+      case "callstmt": walkExpr(st.e); break;
+      case "do": walkBlock(st.body); break;
+      case "if":
+        for (const br of st.branches) { walkExpr(br.cond); walkBlock(br.body); }
+        if (st.orelse) walkBlock(st.orelse);
+        break;
+      case "while": walkExpr(st.cond); walkBlock(st.body); break;
+      case "repeat":
+        push();
+        for (const s of st.body) walkStmt(s);
+        walkExpr(st.cond);
+        pop();
+        break;
+      case "fornum":
+        walkExpr(st.start); walkExpr(st.limit);
+        if (st.step) walkExpr(st.step);
+        push([st.name]);
+        for (const s of st.body) walkStmt(s);
+        pop();
+        break;
+      case "forin":
+        for (const e of st.exprs) walkExpr(e);
+        push(st.names);
+        for (const s of st.body) walkStmt(s);
+        pop();
+        break;
+      case "return":
+        for (const e of st.exprs) walkExpr(e);
+        break;
+      case "break": case "continue": case "noop": break;
+    }
+  }
+  for (const st of ast.body) walkStmt(st);
+  return unsafe;
+}
+
 function buildRenameMap(analysis, opts, nextName) {
   const map = new Map();
   if (!opts.rename) return map;
@@ -585,21 +692,58 @@ function needSpace(prev, curr) {
   if (!prev) return false;
   const isWord = (s) => /[a-zA-Z0-9_]/.test(s);
   if (isWord(prev[prev.length - 1]) && isWord(curr[0])) return true;
-  if (prev === "-" && curr.startsWith("-")) return true;
-  if (prev.endsWith(".") && curr.startsWith(".")) return true;
-  if (/[0-9]/.test(prev[prev.length - 1]) && curr.startsWith(".")) return true;
+  const pl = prev[prev.length - 1], cf = curr[0];
+  if (pl === "-" && cf === "-") return true;
+  if (pl === "." && cf === ".") return true;
+  if (/[0-9]/.test(pl) && cf === ".") return true;
+  if (pl === "<" && (cf === "<" || cf === "=")) return true;
+  if (pl === ">" && (cf === ">" || cf === "=")) return true;
+  if (pl === "=" && cf === "=") return true;
+  if (pl === "[" && (cf === "[" || cf === "=")) return true;
+  if (pl === "/" && (cf === "/" || cf === "=")) return true;
+  if (pl === "~" && cf === "=") return true;
   return false;
 }
 
 function transformTokens(tokens, analysis, ctx) {
   const skip = analysis.skip;
   const parts = [];
-  let braceDepth = 0;
+  // Block stack so we know when a token is directly inside a table field list.
+  // Frames: "{" (table), "ifexpr" (transparent), "ifstmt"/"kw" (statement blocks).
+  const blocks = [];
+  const EXPR_BEFORE_IF = new Set(["=","(","[","{",",","return","..","+","-","*","/","//","%","^","==","~=","<","<=",">",">=","and","or","not"]);
+  const nearestIfKind = () => {
+    for (let j = blocks.length - 1; j >= 0; j--) {
+      if (blocks[j] === "ifexpr") return "ifexpr";
+      if (blocks[j] === "ifstmt" || blocks[j] === "kw") return "stmt";
+    }
+    return "stmt";
+  };
+  const directTableField = () => {
+    for (let j = blocks.length - 1; j >= 0; j--) {
+      if (blocks[j] === "ifexpr") continue;
+      return blocks[j] === "{";
+    }
+    return false;
+  };
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
-    if (t.val === "{") braceDepth++;
-    else if (t.val === "}") braceDepth = Math.max(0, braceDepth - 1);
     if (skip[i]) { parts.push(t.text); continue; }
+    if (t.val === "{") blocks.push("{");
+    else if (t.val === "}") {
+      while (blocks.length && blocks[blocks.length - 1] === "ifexpr") blocks.pop();
+      if (blocks.length && blocks[blocks.length - 1] === "{") blocks.pop();
+    } else if (t.type === "kw" && (t.val === "function" || t.val === "do" || t.val === "while" || t.val === "for" || t.val === "repeat")) {
+      blocks.push("kw");
+    } else if (t.type === "kw" && t.val === "if") {
+      const prev = tokens[i - 1];
+      let kind = "ifstmt";
+      if (prev && (EXPR_BEFORE_IF.has(prev.val) || (prev.val === "else" && nearestIfKind() === "ifexpr"))) kind = "ifexpr";
+      blocks.push(kind);
+    } else if (t.type === "kw" && (t.val === "end" || t.val === "until")) {
+      while (blocks.length && blocks[blocks.length - 1] === "ifexpr") blocks.pop();
+      if (blocks.length && (blocks[blocks.length - 1] === "kw" || blocks[blocks.length - 1] === "ifstmt")) blocks.pop();
+    }
 
     if (t.type === "str" || t.type === "longstr") {
       if (!ctx.opts.enc) { parts.push(t.text); continue; }
@@ -643,7 +787,7 @@ function transformTokens(tokens, analysis, ctx) {
       if (!renamed) { parts.push(name); continue; }
       const prev = tokens[i - 1], next = tokens[i + 1];
       if (prev && (prev.val === "." || prev.val === ":")) { parts.push(name); continue; }
-      if (braceDepth > 0 && prev && (prev.val === "{" || prev.val === ",") && next && next.val === "=") { parts.push(name); continue; }
+      if (directTableField() && prev && (prev.val === "{" || prev.val === "," || prev.val === ";") && next && next.val === "=") { parts.push(name); continue; }
       parts.push(renamed);
       continue;
     }
@@ -709,6 +853,13 @@ function makeApiAliases(nextName) {
 function obfuscateSource(src, opts, nextName) {
   const tokens = tokenize(src);
   const analysis = analyze(tokens);
+  if (opts.rename) {
+    try {
+      const ast = luauParse(src);
+      const globalUsed = findGlobalUsedLocals(ast, analysis.locals);
+      for (const n of globalUsed) analysis.selfShadow.add(n);
+    } catch (e) { /* parser cannot analyse: keep the existing conservative selfShadow set */ }
+  }
   const renameMap = buildRenameMap(analysis, opts, nextName);
 
   const { api, decl: apiDecl } = makeApiAliases(nextName);
@@ -849,6 +1000,7 @@ function luauSkipTypeSimple(tokens, i) {
     return j;
   }
   while (tokens[j] && tokens[j].val === "?") j++;
+  if (tokens[j] && tokens[j].val === "...") j++;
   return j;
 }
 function luauSkipTypeExpr(tokens, i) {
@@ -1036,7 +1188,11 @@ function luauParse(src) {
             return { t: "fornum", name: first, start, limit, step, body };
           }
           const names = [first];
-          while (at(",")) { p++; names.push(expectId()); }
+          while (at(",")) {
+            p++;
+            names.push(expectId());
+            if (at(":")) { p++; skipType(); }
+          }
           expect("in");
           const exprs = parseExprList();
           expect("do");
@@ -1061,7 +1217,7 @@ function luauParse(src) {
     }
     if (t.type === "id" && t.val === "continue") {
       const nt = tokens[p + 1];
-      const asExpr = nt && ["=", ",", ".", "[", "(", ":", "+=", "-=", "*=", "/=", "%=", "^=", "..="].includes(nt.val);
+      const asExpr = nt && ["=", ",", ".", "[", "(", ":", "+=", "-=", "*=", "/=", "//=", "%=", "^=", "..="].includes(nt.val);
       if (!asExpr) { p++; return { t: "continue" }; }
     }
     if (t.val === "::") {
@@ -1090,12 +1246,12 @@ function luauParse(src) {
     // expression statement / assignment
     let first = parsePrefixExp();
     const nxt = tk();
-    if (at("=") || at(",") || (nxt && ["+=","-=","*=","/=","%=","^=","..="].includes(nxt.val))) {
+    if (at("=") || at(",") || (nxt && ["+=","-=","*=","/=","//=","%=","^=","..="].includes(nxt.val))) {
       const targets = [first];
       while (at(",")) { p++; targets.push(parsePrefixExp()); }
       let op = null;
       const ct = tk();
-      if (ct && ["+=","-=","*=","/=","%=","^=","..="].includes(ct.val)) {
+      if (ct && ["+=","-=","*=","/=","//=","%=","^=","..="].includes(ct.val)) {
         op = next().val.slice(0, -1);
       } else {
         expect("=");
@@ -1879,7 +2035,7 @@ function vmCompile(chunk, addString) {
       if (t.t === "name") {
         emitReadVar(ctx, t.n);
         compileExpr(ctx, exprs[0], 1);
-        vmEmit(ctx, VM_BINOPS[binop]);
+        if (binop === "..") vmEmit(ctx, "CONCAT", 2); else vmEmit(ctx, VM_BINOPS[binop]);
         emitWriteVarAfterValue(ctx, t.n);
       } else if (t.t === "field") {
         const base = ctx.nextSlot;
@@ -1889,7 +2045,7 @@ function vmCompile(chunk, addString) {
         vmEmit(ctx, "GETLOCAL", oSlot);
         vmEmit(ctx, "GETFIELD", addConst("str", Array.from(new TextEncoder().encode(t.name))));
         compileExpr(ctx, exprs[0], 1);
-        vmEmit(ctx, VM_BINOPS[binop]);
+        if (binop === "..") vmEmit(ctx, "CONCAT", 2); else vmEmit(ctx, VM_BINOPS[binop]);
         const vSlot = allocHidden(ctx);
         vmEmit(ctx, "DECL", vSlot);
         vmEmit(ctx, "GETLOCAL", oSlot);
@@ -1907,7 +2063,7 @@ function vmCompile(chunk, addString) {
         vmEmit(ctx, "GETLOCAL", kSlot);
         vmEmit(ctx, "GETTABLE");
         compileExpr(ctx, exprs[0], 1);
-        vmEmit(ctx, VM_BINOPS[binop]);
+        if (binop === "..") vmEmit(ctx, "CONCAT", 2); else vmEmit(ctx, VM_BINOPS[binop]);
         const vSlot = allocHidden(ctx);
         vmEmit(ctx, "DECL", vSlot);
         vmEmit(ctx, "GETLOCAL", oSlot);
@@ -2462,8 +2618,10 @@ function needsLuaSpace(a, b) {
   if (at.endsWith("/") && bt.startsWith("/")) return true;
   if (at.endsWith("[") && (bt.startsWith("[") || bt.startsWith("="))) return true;
   if (at.endsWith("~") && bt.startsWith("=")) return true;
-  if (at.endsWith("<") && bt.startsWith("<")) return true;
-  if (at.endsWith(">") && bt.startsWith(">")) return true;
+  if (at.endsWith("<") && (bt.startsWith("<") || bt.startsWith("="))) return true;
+  if (at.endsWith(">") && (bt.startsWith(">") || bt.startsWith("="))) return true;
+  if (at.endsWith("=") && bt.startsWith("=")) return true;
+  if (at.endsWith("/") && bt.startsWith("=")) return true;
   if (at.endsWith(".") && bt.startsWith(".")) return true;
   return false;
 }
