@@ -1,7 +1,7 @@
 const LUA_KEYWORDS = new Set([
   "and","break","do","else","elseif","end","false","for","function",
   "goto","if","in","local","nil","not","or","repeat","return","then",
-  "true","until","while","continue"
+  "true","until","while"
 ]);
 
 // Globals we must never rename (and never use as generated names).
@@ -606,7 +606,7 @@ function transformTokens(tokens, analysis, ctx) {
       const bytes = decodeBytes(t.raw, t.type === "longstr");
       const id = ctx.addString(bytes);
       const idExpr = ctx.opts.num ? obfuscateNumber(String(id), ctx.api.bxor, ctx.api.band) : fmtNum(id);
-      parts.push(`${ctx.decName}(${idExpr})`);
+      parts.push(`(${ctx.decName}(${idExpr}))`);
       continue;
     }
 
@@ -1053,12 +1053,16 @@ function luauParse(src) {
           return { t: "return", exprs };
         }
         case "break": p++; return { t: "break" };
-        case "continue": p++; return { t: "continue" };
         case "goto": {
           p++; expectId();
           return { t: "noop" };
         }
       }
+    }
+    if (t.type === "id" && t.val === "continue") {
+      const nt = tokens[p + 1];
+      const asExpr = nt && ["=", ",", ".", "[", "(", ":", "+=", "-=", "*=", "/=", "%=", "^=", "..="].includes(nt.val);
+      if (!asExpr) { p++; return { t: "continue" }; }
     }
     if (t.val === "::") {
       p++;
@@ -2244,7 +2248,7 @@ local function @@GSUM@@()
 	local function mx(v) h=(h*33+v)%65521 end
 	for i=1,#@@poolv@@ do local s=@@poolv@@[i]; for j=1,#s do mx(@@sbyte@@(s,j)) end end
 	for i=1,#@@keyv@@ do mx(@@keyv@@[i]%65521) end
-	for i=1,KN do local v=@@kt@@[i]; if v==nil then v=@@kst@@[i] end; if v==true then mx(101) elseif v==false then mx(202) else mx(math.floor(v)%65521); mx(math.floor((v%1)*1000003)%65521) end end
+	for i=1,@@KN@@ do local v=@@kt@@[i]; if v==nil then v=@@kst@@[i] end; if v==true then mx(101) elseif v==false then mx(202) else mx(math.floor(v)%65521); mx(math.floor((v%1)*1000003)%65521) end end
 	for i=1,#@@protos@@ do local p=@@protos@@[i]; mx((p.n or 0)%65521); mx((p.p or 0)%65521); mx(p.v and 1 or 2); for j=1,#p.k do mx(p.k[j]%65521) end; mx(p.s%65521); for j=1,#p.u do local d=p.u[j]; mx(d[1]); mx(d[2]%65521) end end
 	return h
 end
@@ -2262,11 +2266,11 @@ local function @@EP@@()
 	return true
 end
 if not @@EP@@() then error("!") end
-if @@GSUM@@()~=GSUM_EXPECT then error("!") end
-local @@stok@@,@@stres@@=@@cp@@(@@run@@,SELF_TEST,{})
-if not @@stok@@ or @@stres@@~=SELF_EXPECT then error("!") end
-if @@GSUM@@()~=GSUM_EXPECT then error("!") end
-return @@run@@(ENTRY, {}, ...)
+if @@GSUM@@()~=@@GSUM_EXPECT@@ then error("!") end
+local @@stok@@,@@stres@@=@@cp@@(@@run@@,@@SELF_TEST@@,{})
+if not @@stok@@ or @@stres@@~=@@SELF_EXPECT@@ then error("!") end
+if @@GSUM@@()~=@@GSUM_EXPECT@@ then error("!") end
+return @@run@@(@@ENTRY@@, {}, ...)
 `;
 
   const H = [];
@@ -2330,11 +2334,11 @@ return @@run@@(ENTRY, {}, ...)
   shuffle(chainEntries);
   const chain = chainEntries.map(([num, body], i) => `${i ? "elseif" : "if"} op==${num} then ${body} `).join("") + "else error(\"!\") end";
   tpl = tpl.replace("<HANDLERS>", chain);
-  tpl = tpl.replace("ENTRY", String(entryIdx));
-  tpl = tpl.replace(/\bKN\b/g, String(compiled.constList.length));
-  tpl = tpl.replace(/\bGSUM_EXPECT\b/g, String(gsumExpect));
-  tpl = tpl.replace(/\bSELF_TEST\b/g, String(stEntry));
-  tpl = tpl.replace(/\bSELF_EXPECT\b/g, String(stExpect));
+  tpl = tpl.replace(/@@ENTRY@@/g, String(entryIdx));
+  tpl = tpl.replace(/@@KN@@/g, String(compiled.constList.length));
+  tpl = tpl.replace(/@@GSUM_EXPECT@@/g, String(gsumExpect));
+  tpl = tpl.replace(/@@SELF_TEST@@/g, String(stEntry));
+  tpl = tpl.replace(/@@SELF_EXPECT@@/g, String(stExpect));
 
   const subst = makeSubst(nextName, {
     sbyte: api.sbyte, schar: api.schar, tcat: api.tcat,
@@ -2444,7 +2448,16 @@ function minifyLua(src) {
 
 document.getElementById("run").onclick = () => {
   const src = document.getElementById("input").value;
-  if (!src.trim()) return;
+  const resultEl = document.getElementById("result");
+  const out = document.getElementById("output");
+  const statEl = document.getElementById("stat");
+
+  if (!src.trim()) {
+    resultEl.hidden = false;
+    out.value = "";
+    statEl.textContent = "Input kosong — tempel script atau pilih file .lua dulu.";
+    return;
+  }
 
   const opts = {
     enc: document.getElementById("optEnc").checked,
@@ -2454,22 +2467,30 @@ document.getElementById("run").onclick = () => {
     minify: document.getElementById("optMin").checked
   };
 
-  const nextName = makeNameGen();
-  let result = obfuscateSource(src, opts, nextName);
-  if (opts.vm) {
-    result = wrapInVM(result, nextName);
-    const nestEl = document.getElementById("optNest");
-    if (!nestEl || nestEl.checked) {
+  let result;
+  try {
+    const nextName = makeNameGen();
+    result = obfuscateSource(src, opts, nextName);
+    if (opts.vm) {
       result = wrapInVM(result, nextName);
+      const nestEl = document.getElementById("optNest");
+      if (!nestEl || nestEl.checked) {
+        result = wrapInVM(result, nextName);
+      }
     }
-  }
-  if (opts.minify) {
-    result = minifyLua(result);
-  } else {
-    result = breakStatements(result);
+    if (opts.minify) {
+      result = minifyLua(result);
+    } else {
+      result = breakStatements(result);
+    }
+  } catch (e) {
+    resultEl.hidden = false;
+    out.value = "";
+    statEl.textContent = "Gagal obfuscate: " + (e && e.message ? e.message : String(e));
+    return;
   }
 
-  document.getElementById("result").hidden = false;
+  resultEl.hidden = false;
   COLS = measureCols();
 
   const title = [...bigRows("VAJESTY"), "", ...bigRows("OBFUS")]
@@ -2492,9 +2513,8 @@ document.getElementById("run").onclick = () => {
     "╚" + "═".repeat(BW) + "╝"
   ].map(l => boxPad + l).join("\n");
 
-  const out = document.getElementById("output");
   out.value = "--[==[\n" + title + "\n\n" + banner + "\n]==]\n" + result;
-  document.getElementById("stat").textContent =
+  statEl.textContent =
     `Asli: ${src.length} karakter → Hasil: ${result.length} karakter, ${result.split("\n").length} baris` + (opts.vm ? " (Bytecode VM Aktif)" : " (Standalone)");
 };
 
