@@ -1344,7 +1344,7 @@ function vmNewCtx(parent) {
 }
 
 function vmEmit(ctx, op, a = 0, b = 0) {
-  if (op !== "JUNK" && Math.random() < 0.03) {
+  if (op !== "JUNK" && Math.random() < 0.04) {
     ctx.code.push({ op: "JUNK", a: randInt(0, 255), b: randInt(0, 255) });
   }
   ctx.code.push({ op, a, b });
@@ -1636,10 +1636,14 @@ function vmCompile(chunk, addString) {
       case "noop": break;
       case "local": {
         compileExprListAdjusted(ctx, st.exprs, st.names.length);
+        const slots = new Array(st.names.length);
         for (let i = st.names.length - 1; i >= 0; i--) {
-          const slot = declare(ctx, st.names[i]);
-          vmEmit(ctx, "DECL", slot);
+          slots[i] = declare(ctx, st.names[i]);
+          vmEmit(ctx, "DECL", slots[i]);
         }
+        // Lua: in `local a, a = 1, 2` the LAST `a` shadows earlier ones.
+        const localScope = ctx.scopes[ctx.scopes.length - 1];
+        for (let i = 0; i < st.names.length; i++) localScope.names.set(st.names[i], slots[i]);
         break;
       }
       case "localfunc": {
@@ -2025,6 +2029,9 @@ function wrapInVM(src, nextName) {
     "local obj = {v = 9}",
     "function obj:get() return self.v end",
     "acc = mix(acc, obj:get() + select(\"#\", 1, 2, 3))",
+    "local function vt(...) return select(\"#\", ...) * 10 + (select(1, ...) or 0) end",
+    "acc = mix(acc, vt(4, 5, 6))",
+    "acc = mix(acc, bit32.bxor(10, 3) + string.byte(\"A\"))",
     "return acc",
   ].join("\n");
   const stCompiled = vmCompile(luauParse(ST_SRC), addString);
@@ -2053,27 +2060,27 @@ function wrapInVM(src, nextName) {
     if (acc > 999999) acc = Math.floor(acc / 7);
     acc = mix(acc, 3 + 4 + 5);
     acc = mix(acc, 9 + 3);
+    const vt = (...a) => a.length * 10 + (a[0] || 0);
+    acc = mix(acc, vt(4, 5, 6));
+    acc = mix(acc, (10 ^ 3) + 65);
     return acc;
   })();
 
   const { protos, entryIdx, constList } = compiled;
 
-  // ---- constants ----
+  // ---- constants (numeric constants stored as canonical decimal strings so
+  // the GSUM hash matches exactly in JS and Lua for every double, incl. 1e308) ----
   const ktEntries = [], kstEntries = [];
-  const luaNum = (v) => {
-    if (Number.isInteger(v) && v >= 0 && v <= 65535) return fmtNum(v);
-    return String(v);
-  };
   for (let i = 0; i < constList.length; i++) {
     const c = constList[i];
-    if (c.kind === "num") ktEntries.push(`[${i + 1}]=${luaNum(c.value)}`);
+    if (c.kind === "num") ktEntries.push(`[${i + 1}]="${String(c.value)}"`);
     else if (c.kind === "bool") ktEntries.push(`[${i + 1}]=${c.value ? "true" : "false"}`);
     else kstEntries.push(`[${i + 1}]=${c.id}`);
   }
 
   // ---- opcode map (canonical + random alias opcodes) ----
   const ALIAS_POOL = VM_OPS.filter((o) => o !== "JUNK");
-  const aliasTargets = shuffle(ALIAS_POOL.slice()).slice(0, 10);
+  const aliasTargets = shuffle(ALIAS_POOL.slice()).slice(0, 16);
   const totalOpNums = VM_OPS.length + aliasTargets.length;
   const allOpNums = shuffle(Array.from({ length: totalOpNums }, (_, i) => i + 1));
   const opNum = {};
@@ -2083,6 +2090,7 @@ function wrapInVM(src, nextName) {
 
   // ---- encode protos (rolling LCG keystream per instruction) ----
   const protoLits = [];
+  const protoDesc = [];
   for (const proto of protos) {
     const code = proto.ctx.code;
     const kop = randInt(0, 255), ka = randInt(0, 65535), kb = randInt(0, 65535);
@@ -2112,13 +2120,21 @@ function wrapInVM(src, nextName) {
     let sum = 0;
     for (let i = 0; i < bytes.length; i++) sum = (sum + bytes[i] * ((i % 17) + 1)) % 65521;
     const b64 = encodeCustomB64(bytes, alpha);
-    proto.k = keys; proto.s = sum;
-    proto.u = proto.upvals.map((u) => (u.from === "loc" ? [1, u.slot] : [2, u.idx]));
-    const ups = proto.upvals.map((u) => (u.from === "loc" ? `{1,${u.slot}}` : `{2,${u.idx}}`)).join(",");
-    protoLits.push(
-      `{n=${proto.maxSlot},p=${proto.nparams || 0},v=${proto.isVararg ? "true" : "false"},` +
-      `u={${ups}},k={${keys.join(",")}},b="${b64}",s=${sum}}`
-    );
+    const ups = proto.upvals.map((u) => (u.from === "loc" ? [1, u.slot] : [2, u.idx]));
+    // descriptor blob: maxSlot u16, nparams u16, isVararg u8, nup u16,
+    // [kind u8, idx u16]*, 12 keys u16, checksum u16
+    const dbytes = [];
+    const d16 = (x) => { dbytes.push(x & 255, Math.floor(x / 256) & 255); };
+    d16(proto.maxSlot || 0);
+    d16(proto.nparams || 0);
+    dbytes.push(proto.isVararg ? 1 : 0);
+    d16(ups.length);
+    for (const [kind, idx] of ups) { dbytes.push(kind); d16(idx); }
+    for (const k of keys) d16(k);
+    d16(sum);
+    const d64 = encodeCustomB64(dbytes, alpha);
+    protoDesc.push(d64);
+    protoLits.push(`{d="${d64}",b="${b64}"}`);
   }
 
   // ---- pool header ----
@@ -2162,19 +2178,16 @@ function wrapInVM(src, nextName) {
     for (const k of keyBytes) mx(k % 65521);
     for (const c of compiled.constList) {
       if (c.kind === "bool") mx(c.value ? 101 : 202);
-      else {
-        const v = c.kind === "str" ? c.id : c.value;
-        mx(Math.floor(v) % 65521);
-        mx(Math.floor((v % 1) * 1000003) % 65521);
+      else if (c.kind === "str") {
+        mx(Math.floor(c.id) % 65521);
+        mx(0);
+      } else {
+        const s = String(c.value);
+        for (let i = 0; i < s.length; i++) mx(s.charCodeAt(i));
       }
     }
-    for (const pr of protos) {
-      mx((pr.maxSlot || 0) % 65521);
-      mx((pr.nparams || 0) % 65521);
-      mx(pr.isVararg ? 1 : 2);
-      for (const k of pr.k) mx(k % 65521);
-      mx(pr.s % 65521);
-      for (const d of pr.u) { mx(d[0]); mx(d[1] % 65521); }
+    for (const s of protoDesc) {
+      for (let i = 0; i < s.length; i++) mx(s.charCodeAt(i));
     }
     return h;
   })();
@@ -2183,7 +2196,7 @@ function wrapInVM(src, nextName) {
   let tpl = `
 local @@G@@ = (getfenv and (getfenv(1) or getfenv(0))) or _G
 local @@NF@@ = @@G@@["next"] or next
-local @@tunp@@, @@tsel@@, @@ts@@, @@cp@@ = table.unpack or unpack, select, tostring, pcall
+local @@tunp@@, @@tsel@@, @@ts@@, @@cp@@, @@tnum@@ = table.unpack or unpack, select, tostring, pcall, tonumber
 local function @@pk@@(...) return {n=@@tsel@@("#",...), ...} end
 ${poolHeader}
 local @@kt@@={${ktEntries.join(",")}}
@@ -2193,6 +2206,20 @@ local @@MRK@@={}
 local function @@loadp@@(ci)
 	local p=@@protos@@[ci]
 	if p.c then return p end
+	local dd=@@b64@@(p.d)
+	local function @@u16@@(o) return @@sbyte@@(dd,o)+@@sbyte@@(dd,o+1)*256 end
+	p.n=@@u16@@(1)
+	p.p=@@u16@@(3)
+	p.v=@@sbyte@@(dd,5)==1
+	local un=@@u16@@(6)
+	local uu={}
+	local o=8
+	for i=1,un do uu[i]={@@sbyte@@(dd,o),@@u16@@(o+1)};o=o+3 end
+	p.u=uu
+	local kk={}
+	for i=1,12 do kk[i]=@@u16@@(o);o=o+2 end
+	p.k=kk
+	p.s=@@u16@@(o)
 	local raw=@@b64@@(p.b)
 	local s=0
 	for i=1,#raw do s=(s+@@sbyte@@(raw,i)*(((i-1)%17)+1))%65521 end
@@ -2216,9 +2243,15 @@ local function @@loadp@@(ci)
 	p.b=nil
 	return p
 end
+local @@kn@@={}
 local function @@K@@(i)
 	local v=@@kt@@[i]
 	if v==nil then return @@dec@@(@@kst@@[i]) end
+	if type(v)=="string" then
+		local n=@@kn@@[i]
+		if n==nil then n=@@tnum@@(v);@@kn@@[i]=n end
+		return n
+	end
 	return v
 end
 local @@run@@
@@ -2248,8 +2281,8 @@ local function @@GSUM@@()
 	local function mx(v) h=(h*33+v)%65521 end
 	for i=1,#@@poolv@@ do local s=@@poolv@@[i]; for j=1,#s do mx(@@sbyte@@(s,j)) end end
 	for i=1,#@@keyv@@ do mx(@@keyv@@[i]%65521) end
-	for i=1,@@KN@@ do local v=@@kt@@[i]; if v==nil then v=@@kst@@[i] end; if v==true then mx(101) elseif v==false then mx(202) else mx(math.floor(v)%65521); mx(math.floor((v%1)*1000003)%65521) end end
-	for i=1,#@@protos@@ do local p=@@protos@@[i]; mx((p.n or 0)%65521); mx((p.p or 0)%65521); mx(p.v and 1 or 2); for j=1,#p.k do mx(p.k[j]%65521) end; mx(p.s%65521); for j=1,#p.u do local d=p.u[j]; mx(d[1]); mx(d[2]%65521) end end
+	for i=1,@@KN@@ do local v=@@kt@@[i]; if v==nil then v=@@kst@@[i] end; if v==true then mx(101) elseif v==false then mx(202) elseif type(v)=="string" then for j=1,#v do mx(@@sbyte@@(v,j)) end else mx(math.floor(v)%65521); mx(math.floor((v%1)*1000003)%65521) end end
+	for i=1,#@@protos@@ do local s=@@protos@@[i].d; for j=1,#s do mx(@@sbyte@@(s,j)) end end
 	return h
 end
 local function @@EP@@()
@@ -2258,6 +2291,7 @@ local function @@EP@@()
 	if @@tcat@@({"a","b"})~="ab" then return false end
 	if @@tsel@@("#",1,2,3)~=3 then return false end
 	if @@ts@@(12)~="12" then return false end
+	if @@tnum@@("12")~=12 then return false end
 	local u1,u2=@@tunp@@({4,5},1,2)
 	if u1~=4 or u2~=5 then return false end
 	if @@bxor@@(5,3)~=6 or @@band@@(6,3)~=2 or @@bor@@(1,2)~=3 or @@lsh@@(1,3)~=8 or @@rsh@@(8,2)~=2 then return false end
@@ -2317,7 +2351,7 @@ return @@run@@(@@ENTRY@@, {}, ...)
   H.push(["BXOR", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@bxor@@(x,y)"]);
   H.push(["SHL", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@lsh@@(x,y)"]);
   H.push(["SHR", "local y=st[sp];local x=st[sp-1];sp=sp-1;st[sp]=@@rsh@@(x,y)"]);
-  H.push(["CLOSURE", "local p2=@@protos@@[a];local ups={};for j=1,#p2.u do local d=p2.u[j];if d[1]==1 then ups[j-1]=slots[d[2]] else ups[j-1]=up[d[2]] end end;sp=sp+1;local ci2=a;st[sp]=function(...) return @@run@@(ci2,ups,...) end"]);
+  H.push(["CLOSURE", "local p2=@@protos@@[a];if not p2.c then @@loadp@@(a) end;local ups={};for j=1,#p2.u do local d=p2.u[j];if d[1]==1 then ups[j-1]=slots[d[2]] else ups[j-1]=up[d[2]] end end;sp=sp+1;local ci2=a;st[sp]=function(...) return @@run@@(ci2,ups,...) end"]);
   H.push(["VARARG", "for j=1,a do sp=sp+1;st[sp]=va[vp+j] end"]);
   H.push(["VARARGTOP", "for j=vp+1,nva do sp=sp+1;st[sp]=va[j] end"]);
   H.push(["SETLIST", "local m=sp;while st[m]~=@@MRK@@ do m=m-1 end;local t=slots[a].v;local ix=b;for j=m+1,sp do t[ix]=st[j];ix=ix+1 end;sp=m-1"]);
